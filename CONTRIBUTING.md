@@ -1,0 +1,56 @@
+# Contributing to Shelfmark
+
+Thanks for taking the time to contribute. Shelfmark is a native macOS app written in Rust and GPUI, so the development workflow is macOS-only.
+
+## Setup
+
+Requirements:
+
+- macOS 14 or newer
+- Rust 1.87 or newer (install via [rustup](https://rustup.rs))
+- Xcode command line tools (`xcode-select --install`)
+
+```bash
+git clone https://github.com/beingbalveer/shelfmark.git
+cd shelfmark
+cargo build
+```
+
+`cargo run` starts the app without a bundle. Use `./scripts/run-debug.sh` to build and launch a proper debug `.app` so the Dock, app switcher, and Finder integration show the real icon and name.
+
+## Before you open a pull request
+
+Run the same checks as CI:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+If you changed the UI, include a screenshot in the pull request. If you changed the icon vector (`resources/AppIcon.svg`), regenerate every raster asset:
+
+```bash
+./tools/render-icon.sh
+```
+
+Do not hand-edit the generated PNGs or `AppIcon.icns`.
+
+## Pull requests
+
+- Keep a pull request focused on one change.
+- Describe the problem and the approach, not just the files touched.
+- Add or update tests when behavior changes, especially in `store.rs`, `fuzzy.rs`, and the persistence paths.
+- Update `README.md` or `CHANGELOG.md` when the change affects users.
+- Make sure the working tree is clean apart from your intended changes and that no generated build output is committed.
+
+## Commit messages
+
+Use the imperative mood in the subject line, for example:
+
+```
+Add folder drag-to-reparent
+Fix session restore after a missing file
+```
+
+By contributing, you agree that your contribution is licensed under the repository's [MIT License](LICENSE).

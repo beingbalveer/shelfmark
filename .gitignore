@@ -1,0 +1,11 @@
+.DS_Store
+target/
+dist/
+.env*
+*.log
+.idea/
+.vscode/
+*.dmg
+*.zip
+*.AppImage
+/Shelfmark.app/
