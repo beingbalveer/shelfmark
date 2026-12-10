@@ -7,6 +7,7 @@ use crate::store::ViewMode;
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Editor;
+use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder;
 
@@ -362,6 +363,7 @@ impl Shelfmark {
                     .with_blockquote_style(blockquote)
                     .with_dark(self.dark_mode);
 
+                let preview_state = doc.preview_state.clone();
                 let preview = match doc.preview_state.as_ref() {
                     // Reuse the parsed document owned by the tab; switching
                     // tabs never rebuilds or re-parses the preview.
@@ -378,7 +380,7 @@ impl Shelfmark {
                 let action_mono = cx.theme().mono_font_family.clone();
                 let action_border = extra.outline_variant;
 
-                div()
+                let scroll = div()
                     .id(("preview-scroll", self.active))
                     .size_full()
                     .bg(theme.tab_active)
@@ -463,8 +465,23 @@ impl Shelfmark {
                                         }
                                     }),
                             ),
-                    )
-                    .into_any_element()
+                    );
+
+                match preview_state {
+                    Some(state) => scroll
+                        .context_menu(move |menu, _, cx| {
+                            let has_selection = !state.read(cx).selected_text().trim().is_empty();
+                            menu.menu_with_disabled(
+                                "Copy",
+                                Box::new(CopyPreviewSelection),
+                                !has_selection,
+                            )
+                            .separator()
+                            .menu("Select All", Box::new(SelectAllPreview))
+                        })
+                        .into_any_element(),
+                    None => scroll.into_any_element(),
+                }
             }
             ViewMode::Edit => {
                 if let Some(editor) = &doc.editor {
