@@ -7,6 +7,7 @@ use crate::store::ViewMode;
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Editor;
+use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder;
 
@@ -378,12 +379,24 @@ impl Shelfmark {
                 let action_mono = cx.theme().mono_font_family.clone();
                 let action_border = extra.outline_variant;
 
+                let preview_state = doc.preview_state.clone();
+
                 div()
                     .id(("preview-scroll", self.active))
                     .size_full()
                     .bg(theme.tab_active)
                     .overflow_y_scroll()
                     .track_scroll(&doc.preview_scroll)
+                    .context_menu(move |menu, _, cx| {
+                        // Opened lazily, so the live selection decides whether
+                        // Copy is offered rather than the one at render time.
+                        let has_selection = preview_state
+                            .as_ref()
+                            .is_some_and(|state| !state.read(cx).selected_text().trim().is_empty());
+                        menu.menu_with_enable("Copy", Box::new(CopyPreviewSelection), has_selection)
+                            .separator()
+                            .menu("Select All", Box::new(SelectAllPreview))
+                    })
                     .child(
                         div()
                             .w_full()

@@ -84,6 +84,8 @@ actions!(
         MenuEdit,
         NextResult,
         PrevResult,
+        CopyPreviewSelection,
+        SelectAllPreview,
         QuitApp
     ]
 );
@@ -1147,6 +1149,37 @@ impl Shelfmark {
         self.save_active(cx);
     }
 
+    /// Copy the preview selection, matching what ⌘C copies in the preview.
+    fn action_copy_preview(
+        &mut self,
+        _: &CopyPreviewSelection,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.active_doc().and_then(|doc| doc.preview_state.clone()) else {
+            return;
+        };
+        let text = state.read(cx).selected_text().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    fn action_select_all_preview(
+        &mut self,
+        _: &SelectAllPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.active_doc().and_then(|doc| doc.preview_state.clone()) else {
+            return;
+        };
+        state.update(cx, |state, cx| state.select_all(cx));
+        let focus = state.read(cx).focus_handle().clone();
+        focus.focus(window, cx);
+    }
+
     fn action_close(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
         if !self.docs.is_empty() {
             self.request_close(self.active, cx);
@@ -1584,6 +1617,8 @@ impl Render for Shelfmark {
             .on_action(cx.listener(Self::action_switcher))
             .on_action(cx.listener(Self::action_toggle))
             .on_action(cx.listener(Self::action_save))
+            .on_action(cx.listener(Self::action_copy_preview))
+            .on_action(cx.listener(Self::action_select_all_preview))
             .on_action(cx.listener(Self::action_close))
             .on_action(cx.listener(Self::action_next))
             .on_action(cx.listener(Self::action_prev))
