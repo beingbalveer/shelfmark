@@ -9,3 +9,5 @@ dist/
 *.zip
 *.AppImage
 /Shelfmark.app/
+.multica/
+.opencode/
