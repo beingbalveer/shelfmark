@@ -10,13 +10,11 @@ Work on this repository moves through the project's issue pipeline, never throug
 
 Each step is its own Multica run with its own branch. Every run must end with its artifact posted on the issue — a plan comment, a branch/PR summary, or a verdict. Do not implement another step's work, and do not do repo work in chat.
 
-## Delegation and subagents
+## No subagents
 
-Subagents exist inside a single run, but they are **not visible in Multica** and they do not survive the run:
+This repository does not use subagents. Do not call the `subagent` tool and do not spawn child sessions.
 
-- A Multica run ends when the top-level turn ends. Never end a turn while a subagent is still running or any work is outstanding — the child is orphaned, its result is lost, and the issue gets a status line instead of an artifact.
-- Delegate only work whose result you collect and use in the same turn (read-only exploration, a search, a second opinion). Never delegate the deliverable itself and stop.
-- Prefer foreground work. If a subagent call returns immediately, keep the turn alive until its result arrives, or do the work directly.
+A Multica run is a single top-level turn with no visibility into children: a subagent's result never reaches the workspace, and any child still running when the turn ends is orphaned. Do the work directly in this run — reads, searches, edits, builds, tests, and shell commands — and deliver the artifact before the turn ends. Never end a turn with work outstanding or a promise to report back later.
 
 ## Parallel work
 
