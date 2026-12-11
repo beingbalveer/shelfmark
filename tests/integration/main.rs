@@ -5,4 +5,5 @@
 
 mod library;
 mod links;
+mod persistence;
 mod switcher;
