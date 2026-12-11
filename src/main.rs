@@ -4,6 +4,7 @@ mod logo;
 mod menu;
 mod platform;
 mod theme;
+mod watcher;
 mod window;
 
 pub use shelfmark::{fuzzy, links, logging, store, switcher};

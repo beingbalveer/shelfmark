@@ -617,7 +617,7 @@ pub fn canonical_path(path: &Path) -> PathBuf {
 }
 
 impl Library {
-    pub(crate) fn normalize_paths(&mut self) -> NormalizeReport {
+    pub fn normalize_paths(&mut self) -> NormalizeReport {
         let mut report = NormalizeReport::default();
         let mut files: Vec<LibraryFile> = Vec::with_capacity(self.files.len());
         let mut index: HashMap<PathBuf, usize> = HashMap::new();

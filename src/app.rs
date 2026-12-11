@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::base::input::Escape;
 use gpui_kit::base::text::TextViewState;
@@ -25,6 +25,7 @@ use crate::store::{
     ThemePreference, ViewMode, WindowRect, atomic_write, canonical_path, sidebar_max_width,
 };
 use crate::theme::ExtraColors;
+use crate::watcher::FileWatcher;
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = shelfmark, no_json)]
@@ -166,20 +167,46 @@ pub struct Shelfmark {
     pending_start_fresh: bool,
 
     status: Option<SharedString>,
-    status_since: Option<Instant>,
     status_is_error: bool,
     pending_close: Option<PathBuf>,
     pending_quit: bool,
 
     session_dirty: bool,
-    session_save_due: Option<Instant>,
 
-    live_reload_task: Task<()>,
+    /// Coalesces watcher events into one refresh.
+    watcher_task: Task<()>,
+    /// Handles Finder opens, links, and quit requests without polling.
+    platform_task: Task<()>,
+    /// Debounced session write.
+    session_task: Task<()>,
+    /// Clears a status message after [`STATUS_LIFETIME`].
+    status_task: Task<()>,
+    /// Low-frequency safety net while a tab is dirty/missing or a watch failed.
+    fallback_task: Task<()>,
+    fallback_running: bool,
+
+    watcher: FileWatcher,
+    /// Whether every directory the app needs is currently watched.
+    watches_ok: bool,
+    _window_bounds_subscription: Subscription,
+    _window_activation_subscription: Subscription,
+    _window_appearance_subscription: Subscription,
 }
 
 /// Delay before a queued session write runs. Keeping it off the tab-switch
 /// path means the write lands once the UI has settled.
 const SESSION_SAVE_DELAY: Duration = Duration::from_millis(350);
+
+/// A single save can emit several filesystem events; wait this long after the
+/// first one so a burst becomes one refresh.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// Safety net for dropped watches and files a backend never reports. Only runs
+/// while a tab is dirty/missing or a watch could not be installed.
+const FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long a status message stays visible.
+const STATUS_LIFETIME: Duration = Duration::from_secs(4);
 
 impl Shelfmark {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -240,6 +267,34 @@ impl Shelfmark {
             .map(|folder| folder.id)
             .collect();
 
+        let (watch_sender, watch_receiver) = async_channel::unbounded();
+        let platform_events = platform::wake_receiver();
+
+        let bounds_subscription = cx.observe_window_bounds(window, |this, window, cx| {
+            this.persist_window_rect(window, cx);
+        });
+        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.sync_watchers();
+                this.refresh_from_disk(cx);
+            }
+        });
+        let appearance_subscription = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.store.settings.theme != ThemePreference::System {
+                return;
+            }
+            let dark = matches!(
+                window.appearance(),
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            );
+            if dark != this.dark_mode {
+                this.dark_mode = dark;
+                crate::theme::apply(cx, dark, this.font_size);
+                window.refresh();
+                cx.notify();
+            }
+        });
+
         let mut app = Self {
             store,
             docs: Vec::new(),
@@ -276,13 +331,21 @@ impl Shelfmark {
             pending_delete_folder: None,
             pending_start_fresh: false,
             status: None,
-            status_since: None,
             status_is_error: false,
             pending_close: None,
             pending_quit: false,
             session_dirty: false,
-            session_save_due: None,
-            live_reload_task: Task::ready(()),
+            watcher_task: Task::ready(()),
+            platform_task: Task::ready(()),
+            session_task: Task::ready(()),
+            status_task: Task::ready(()),
+            fallback_task: Task::ready(()),
+            fallback_running: false,
+            watcher: FileWatcher::new(watch_sender),
+            watches_ok: false,
+            _window_bounds_subscription: bounds_subscription,
+            _window_activation_subscription: activation_subscription,
+            _window_appearance_subscription: appearance_subscription,
         };
 
         app.restore_session(window, cx);
@@ -296,27 +359,29 @@ impl Shelfmark {
             app.open_paths(cli_paths, window, cx);
         }
 
-        cx.defer_in(window, |this, window, cx| {
-            this.focus_handle.focus(window, cx);
+        app.sync_watchers();
+        app.drain_platform_events(window, cx);
+        app.ensure_fallback(cx);
+
+        app.watcher_task = cx.spawn(async move |this, cx| {
+            while watch_receiver.recv().await.is_ok() {
+                // A save can emit several events; one refresh per burst.
+                cx.background_executor().timer(WATCH_DEBOUNCE).await;
+                while watch_receiver.try_recv().is_ok() {}
+                if this
+                    .update(cx, |this, cx| this.refresh_from_disk(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
         });
 
-        app.live_reload_task = cx.spawn_in(window, async move |this, cx| {
-            let mut ticks: u64 = 0;
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(50))
-                    .await;
-                let check_disk = ticks.is_multiple_of(10);
-                ticks = ticks.wrapping_add(1);
+        app.platform_task = cx.spawn_in(window, async move |this, cx| {
+            while platform_events.recv().await.is_ok() {
                 if this
                     .update_in(cx, |this, window, cx| {
-                        if this.flush_session_if_due() {
-                            cx.notify();
-                        }
-                        this.poll_sources(window, cx);
-                        if check_disk {
-                            this.poll_disk_changes(window, cx);
-                        }
+                        this.drain_platform_events(window, cx)
                     })
                     .is_err()
                 {
@@ -325,40 +390,57 @@ impl Shelfmark {
             }
         });
 
+        cx.defer_in(window, |this, window, cx| {
+            this.focus_handle.focus(window, cx);
+        });
+
         app
     }
 
-    fn set_status(&mut self, status: impl Into<SharedString>) {
+    fn set_status(&mut self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.status = Some(status.into());
-        self.status_since = Some(Instant::now());
         self.status_is_error = false;
+        self.schedule_status_clear(cx);
     }
 
-    fn set_status_error(&mut self, status: impl Into<SharedString>) {
+    fn set_status_error(&mut self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.status = Some(status.into());
-        self.status_since = Some(Instant::now());
         self.status_is_error = true;
+        self.schedule_status_clear(cx);
+    }
+
+    /// Replaces any pending expiry so a new message gets its full lifetime.
+    fn schedule_status_clear(&mut self, cx: &mut Context<Self>) {
+        self.status_task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STATUS_LIFETIME).await;
+            let _ = this.update(cx, |this, cx| {
+                this.status = None;
+                this.status_is_error = false;
+                cx.notify();
+            });
+        });
     }
 
     /// Routes a store save to the status bar. Autosaves stay quiet on success;
     /// every failure is visible instead of being swallowed.
-    fn report_save(&mut self, result: std::io::Result<()>, label: &str) {
+    fn report_save(&mut self, result: std::io::Result<()>, label: &str, cx: &mut Context<Self>) {
         if let Err(error) = result {
-            self.set_status_error(format!("Could not save {label}: {error}"));
+            self.set_status_error(format!("Could not save {label}: {error}"), cx);
         }
     }
 
     /// Persists settings unless the file on disk was unreadable at load time;
     /// replacing it with this run's defaults would discard the only copy.
-    fn persist_settings(&mut self) {
+    fn persist_settings(&mut self, cx: &mut Context<Self>) {
         if !self.store.settings_writable() {
             self.set_status_error(
                 "Could not save settings: settings.json could not be read and was left untouched",
+                cx,
             );
             return;
         }
         let result = self.store.save_settings();
-        self.report_save(result, "settings");
+        self.report_save(result, "settings", cx);
     }
 
     // MARK: - Recovery
@@ -373,9 +455,9 @@ impl Shelfmark {
                     .iter()
                     .map(|folder| folder.id)
                     .collect();
-                self.set_status("Restored library from backup");
+                self.set_status("Restored library from backup", cx);
             }
-            Err(error) => self.set_status_error(format!("Could not restore backup: {error}")),
+            Err(error) => self.set_status_error(format!("Could not restore backup: {error}"), cx),
         }
         cx.notify();
     }
@@ -385,9 +467,11 @@ impl Shelfmark {
         match self.store.start_fresh() {
             Ok(()) => {
                 self.expanded_folders.clear();
-                self.set_status("Started a new library");
+                self.set_status("Started a new library", cx);
             }
-            Err(error) => self.set_status_error(format!("Could not start a new library: {error}")),
+            Err(error) => {
+                self.set_status_error(format!("Could not start a new library: {error}"), cx)
+            }
         }
         cx.notify();
     }
@@ -397,7 +481,7 @@ impl Shelfmark {
             .arg(&self.store.dir)
             .spawn()
         {
-            self.set_status_error(format!("Could not open data folder: {error}"));
+            self.set_status_error(format!("Could not open data folder: {error}"), cx);
         }
         cx.notify();
     }
@@ -453,7 +537,7 @@ impl Shelfmark {
         // An unreadable session file is left untouched; the in-memory state for
         // this run is the default one.
         if self.store.session_writable() {
-            self.persist_session();
+            self.persist_session(cx);
         }
 
         for index in 0..self.docs.len() {
@@ -468,16 +552,19 @@ impl Shelfmark {
         cx.notify();
     }
 
-    fn persist_session(&mut self) {
+    fn persist_session(&mut self, cx: &mut Context<Self>) {
         self.store.session.files = self.docs.iter().map(|doc| doc.path.clone()).collect();
         self.store.session.modes = self.docs.iter().map(|doc| doc.mode).collect();
         self.store.session.active = self.active;
-        self.queue_session_save();
+        self.queue_session_save(cx);
     }
 
-    fn queue_session_save(&mut self) {
+    fn queue_session_save(&mut self, cx: &mut Context<Self>) {
         self.session_dirty = true;
-        self.session_save_due = Some(Instant::now() + SESSION_SAVE_DELAY);
+        self.session_task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SESSION_SAVE_DELAY).await;
+            let _ = this.update(cx, |this, _| this.flush_session());
+        });
     }
 
     pub(crate) fn flush_session(&mut self) -> bool {
@@ -485,27 +572,17 @@ impl Shelfmark {
             return false;
         }
         self.session_dirty = false;
-        self.session_save_due = None;
         if !self.store.session_writable() {
             // The file could not be parsed at load time; keep it as-is rather
             // than replacing it with the defaults used for this run.
             return false;
         }
         let result = self.store.save_session();
-        let failed = result.is_err();
-        self.report_save(result, "session");
-        failed
-    }
-
-    fn flush_session_if_due(&mut self) -> bool {
-        if self.session_dirty
-            && self
-                .session_save_due
-                .is_some_and(|due| Instant::now() >= due)
-        {
-            return self.flush_session();
+        if let Err(error) = &result {
+            self.status = Some(format!("Could not save session: {error}").into());
+            self.status_is_error = true;
         }
-        false
+        result.is_err()
     }
 
     /// Creates the tab's parsed preview state ahead of time. The state entity
@@ -567,7 +644,7 @@ impl Shelfmark {
         for path in paths.into_iter().filter(|path| is_markdown(path)) {
             self.open_path(path, window, cx);
         }
-        self.persist_session();
+        self.persist_session(cx);
         cx.notify();
     }
 
@@ -575,7 +652,7 @@ impl Shelfmark {
         let path = canonical_path(&path);
         if let Some(index) = self.docs.iter().position(|doc| doc.path == path) {
             self.active = index;
-            self.persist_session();
+            self.persist_session(cx);
             cx.notify();
             return;
         }
@@ -583,7 +660,7 @@ impl Shelfmark {
         let content = match fs::read_to_string(&path) {
             Ok(content) => content,
             Err(error) => {
-                self.set_status_error(format!("Could not open {}: {error}", path.display()));
+                self.set_status_error(format!("Could not open {}: {error}", path.display()), cx);
                 cx.notify();
                 return;
             }
@@ -598,7 +675,7 @@ impl Shelfmark {
 
         self.store.library.ensure_file(&path);
         let result = self.store.save_library();
-        self.report_save(result, "library");
+        self.report_save(result, "library", cx);
 
         self.docs.push(Document {
             path,
@@ -620,11 +697,13 @@ impl Shelfmark {
         let index = self.docs.len() - 1;
         self.ensure_preview_state(index, cx);
         self.active = index;
-        self.persist_session();
+        self.persist_session(cx);
+        self.sync_watchers();
+        self.ensure_fallback(cx);
         self.status = None;
         // Save last so a failure is not cleared by the successful-open status.
         let result = self.store.save_library();
-        self.report_save(result, "library");
+        self.report_save(result, "library", cx);
         cx.notify();
     }
 
@@ -634,7 +713,9 @@ impl Shelfmark {
         }
         self.docs.remove(index);
         self.active = active_after_removal(self.active, index, self.docs.len());
-        self.persist_session();
+        self.persist_session(cx);
+        self.sync_watchers();
+        self.ensure_fallback(cx);
         platform::set_unsaved(self.docs.iter().any(|doc| doc.is_dirty()));
         cx.notify();
     }
@@ -667,7 +748,7 @@ impl Shelfmark {
     fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.docs.len() && index != self.active {
             self.active = index;
-            self.persist_session();
+            self.persist_session(cx);
             cx.notify();
         }
     }
@@ -698,6 +779,7 @@ impl Shelfmark {
                         this.refresh_doc_preview(index, cx);
                     }
                     platform::set_unsaved(this.docs.iter().any(|doc| doc.is_dirty()));
+                    this.ensure_fallback(cx);
                     cx.notify();
                 }
             });
@@ -745,7 +827,8 @@ impl Shelfmark {
                 self.refresh_doc_preview(index, cx);
             }
         }
-        self.persist_session();
+        self.persist_session(cx);
+        self.ensure_fallback(cx);
         cx.notify();
     }
 
@@ -773,17 +856,18 @@ impl Shelfmark {
             Err(error) => (false, format!("Could not save {}: {error}", path.display())),
         };
         if saved {
-            self.set_status(message);
+            self.set_status(message, cx);
         } else {
-            self.set_status_error(message);
+            self.set_status_error(message, cx);
         }
         let unsaved = self.docs.iter().any(|doc| doc.is_dirty());
         platform::set_unsaved(unsaved);
+        self.ensure_fallback(cx);
         cx.notify();
         saved
     }
 
-    fn persist_window_rect(&mut self, window: &Window) {
+    fn persist_window_rect(&mut self, window: &Window, cx: &mut Context<Self>) {
         let bounds = window.bounds();
         let rect = WindowRect {
             x: bounds.origin.x.into(),
@@ -799,7 +883,7 @@ impl Shelfmark {
         });
         if changed {
             self.store.session.window = Some(rect);
-            self.queue_session_save();
+            self.queue_session_save(cx);
         }
     }
 
@@ -808,7 +892,7 @@ impl Shelfmark {
             return;
         };
         let Ok(content) = fs::read_to_string(path) else {
-            self.set_status_error(format!("Could not reload {}", path.display()));
+            self.set_status_error(format!("Could not reload {}", path.display()), cx);
             cx.notify();
             return;
         };
@@ -825,6 +909,7 @@ impl Shelfmark {
         }
         self.refresh_doc_preview(index, cx);
         platform::set_unsaved(self.docs.iter().any(|doc| doc.is_dirty()));
+        self.ensure_fallback(cx);
         cx.notify();
     }
 
@@ -839,21 +924,23 @@ impl Shelfmark {
             Ok(path) => self.open_path(path, window, cx),
             Err(LinkError::Anchor | LinkError::NotAFile) => {}
             Err(LinkError::Malformed) => {
-                self.set_status_error(format!("Could not resolve link: {link}"));
+                self.set_status_error(format!("Could not resolve link: {link}"), cx);
                 cx.notify();
             }
             Err(LinkError::NotMarkdown) => {
-                self.set_status_error(format!("Not a Markdown link: {link}"));
+                self.set_status_error(format!("Not a Markdown link: {link}"), cx);
                 cx.notify();
             }
             Err(LinkError::Missing(path)) => {
-                self.set_status_error(format!("Link target not found: {}", path.display()));
+                self.set_status_error(format!("Link target not found: {}", path.display()), cx);
                 cx.notify();
             }
         }
     }
 
-    fn poll_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Handles queued Finder opens, links, and quit requests. Woken by the
+    /// platform callbacks rather than a timer.
+    fn drain_platform_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let incoming = platform::drain_open_paths();
         if !incoming.is_empty() {
             self.open_paths(incoming, window, cx);
@@ -864,73 +951,101 @@ impl Shelfmark {
         if platform::take_quit_request() {
             self.request_quit(window, cx);
         }
-        if self
-            .status_since
-            .map(|since| since.elapsed() > Duration::from_secs(4))
-            .unwrap_or(false)
-        {
-            self.status = None;
-            self.status_since = None;
-            self.status_is_error = false;
-            cx.notify();
-        }
     }
 
-    fn poll_disk_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.persist_window_rect(window);
-        if self.store.settings.theme == ThemePreference::System {
-            let dark = matches!(
-                window.appearance(),
-                WindowAppearance::Dark | WindowAppearance::VibrantDark
-            );
-            if dark != self.dark_mode {
-                self.dark_mode = dark;
-                crate::theme::apply(cx, dark, self.font_size);
-                window.refresh();
-                cx.notify();
+    // MARK: - Watching
+
+    /// Points the watcher at exactly the directories the open tabs and the
+    /// library need, dropping watchers for directories no tab uses.
+    fn sync_watchers(&mut self) {
+        let mut roots = BTreeSet::new();
+        roots.insert(self.store.dir.clone());
+        for doc in &self.docs {
+            if let Some(parent) = doc.path.parent() {
+                roots.insert(parent.to_path_buf());
             }
         }
+        let roots: Vec<PathBuf> = roots.into_iter().collect();
+        self.watches_ok = self.watcher.sync(&roots);
+    }
+
+    /// Refreshes open documents and the library when the filesystem reports a
+    /// change, then keeps the fallback timer up to date.
+    fn refresh_from_disk(&mut self, cx: &mut Context<Self>) {
+        self.refresh_documents_from_disk(cx);
+        self.reload_library_if_changed(cx);
+        self.ensure_fallback(cx);
+    }
+
+    fn refresh_documents_from_disk(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
         let mut preview_changed = Vec::new();
         let mut present_again = Vec::new();
-        for (index, doc) in self.docs.iter_mut().enumerate() {
-            let metadata = fs::metadata(&doc.path);
+
+        for index in 0..self.docs.len() {
+            let path = self.docs[index].path.clone();
+            let metadata = fs::metadata(&path);
+            let exists = metadata.is_ok();
             let modified = metadata.as_ref().ok().and_then(|m| m.modified().ok());
-            if metadata.is_err() {
-                if !doc.missing {
-                    doc.missing = true;
-                    changed = true;
-                }
-                continue;
-            }
-            if doc.missing {
+            let was_missing = self.docs[index].missing;
+            // A recreated file may keep its old modification time, so always
+            // read it once after a path comes back.
+            let modified_changed = was_missing || modified != self.docs[index].modified;
+            let content = if exists && modified_changed {
+                fs::read_to_string(&path).ok()
+            } else {
+                None
+            };
+            let change = classify_disk_change(
+                was_missing,
+                self.docs[index].is_dirty(),
+                self.docs[index].mode == ViewMode::Edit,
+                &self.docs[index].content,
+                DiskObservation {
+                    exists,
+                    content: content.as_deref(),
+                    modified_changed,
+                },
+            );
+            let doc = &mut self.docs[index];
+            if was_missing && exists && change != DiskChange::Missing {
                 doc.missing = false;
                 changed = true;
                 present_again.push(index);
             }
-            if modified == doc.modified {
-                continue;
-            }
-            let Ok(content) = fs::read_to_string(&doc.path) else {
-                continue;
-            };
-            doc.modified = modified;
-            if content == doc.content {
-                continue;
-            }
-            if doc.is_dirty() || doc.mode == ViewMode::Edit {
-                doc.external_change = true;
-                changed = true;
-            } else {
-                doc.content = content.clone();
-                doc.preview = content::preview_markdown(&content);
-                doc.preview_revision = doc.preview_revision.wrapping_add(1);
-                doc.saved_content = content;
-                doc.external_change = false;
-                changed = true;
-                preview_changed.push(index);
+            match change {
+                DiskChange::Missing => {
+                    doc.missing = true;
+                    changed = true;
+                }
+                DiskChange::Unchanged => {
+                    if content.is_some() {
+                        // Same bytes: remember the new timestamp so the next
+                        // event does not read the file again.
+                        doc.modified = modified;
+                    }
+                }
+                DiskChange::External => {
+                    // Never replace unsaved local edits.
+                    doc.external_change = true;
+                    doc.modified = modified;
+                    changed = true;
+                }
+                DiskChange::Reload => {
+                    let Some(content) = content else {
+                        continue;
+                    };
+                    doc.content = content.clone();
+                    doc.saved_content = content;
+                    doc.external_change = false;
+                    doc.modified = modified;
+                    doc.refresh_preview();
+                    changed = true;
+                    preview_changed.push(index);
+                }
             }
         }
+
         for index in present_again {
             self.ensure_preview_state(index, cx);
         }
@@ -942,12 +1057,76 @@ impl Shelfmark {
         }
     }
 
+    /// Reloads `library.json` when another process rewrote it. The app's own
+    /// writes are compared byte for byte and ignored, so saving a folder name
+    /// never triggers a reload.
+    fn reload_library_if_changed(&mut self, cx: &mut Context<Self>) {
+        if self.inline_folder_edit.is_some()
+            || self.renaming_folder.is_some()
+            || self.pending_delete_folder.is_some()
+        {
+            return;
+        }
+        let path = self.store.dir.join("library.json");
+        let Ok(bytes) = fs::read(&path) else {
+            return;
+        };
+        if !library_changed(&self.store.library, &bytes) {
+            return;
+        }
+        let Ok(library) = serde_json::from_slice::<Library>(&bytes) else {
+            // Leave a malformed file to the persistence layer instead of
+            // clobbering the in-memory library.
+            return;
+        };
+        self.store.library = library;
+        self.store.library.normalize_paths();
+        let folder_ids: HashSet<u64> = self
+            .store
+            .library
+            .folders
+            .iter()
+            .map(|folder| folder.id)
+            .collect();
+        self.expanded_folders.retain(|id| folder_ids.contains(id));
+        cx.notify();
+    }
+
+    /// Keeps a 30 s fallback running only while a tab is dirty or missing, or
+    /// a watch could not be installed. The task exits on its own once nothing
+    /// needs it.
+    fn ensure_fallback(&mut self, cx: &mut Context<Self>) {
+        if self.fallback_running || !self.needs_fallback() {
+            return;
+        }
+        self.fallback_running = true;
+        self.fallback_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(FALLBACK_INTERVAL).await;
+                let needed = this
+                    .update(cx, |this, cx| {
+                        this.refresh_from_disk(cx);
+                        this.needs_fallback()
+                    })
+                    .unwrap_or(false);
+                if !needed {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, _| this.fallback_running = false);
+        });
+    }
+
+    fn needs_fallback(&self) -> bool {
+        !self.watches_ok || self.docs.iter().any(|doc| doc.is_dirty() || doc.missing)
+    }
+
     // MARK: - Library
 
     fn add_to_folder(&mut self, path: &Path, folder_id: u64, cx: &mut Context<Self>) {
         self.store.library.add_file_to_folder(path, folder_id);
         let result = self.store.save_library();
-        self.report_save(result, "library");
+        self.report_save(result, "library", cx);
         self.expanded_folders.insert(folder_id);
         cx.notify();
     }
@@ -974,32 +1153,33 @@ impl Shelfmark {
         match self.store.library.move_folder(folder_id, new_parent) {
             Ok(()) => {
                 let result = self.store.save_library();
-                self.report_save(result, "library");
+                self.report_save(result, "library", cx);
                 if let Some(parent) = new_parent {
                     self.expanded_folders.insert(parent);
                 }
                 self.reveal_folder(folder_id);
                 let name = folder_name.unwrap_or_else(|| "Folder".to_string());
                 match parent_name {
-                    Some(parent) => self.set_status(format!("Moved {name} into {parent}")),
-                    None => self.set_status(format!("Moved {name} to top level")),
+                    Some(parent) => self.set_status(format!("Moved {name} into {parent}"), cx),
+                    None => self.set_status(format!("Moved {name} to top level"), cx),
                 }
             }
             Err(FolderMoveError::NotFound) => {
-                self.set_status_error("That folder no longer exists");
+                self.set_status_error("That folder no longer exists", cx);
             }
             Err(FolderMoveError::IntoItself) => {
                 let name = folder_name.unwrap_or_else(|| "A folder".to_string());
-                self.set_status_error(format!("Cannot move {name} into itself"));
+                self.set_status_error(format!("Cannot move {name} into itself"), cx);
             }
             Err(FolderMoveError::IntoDescendant) => {
                 let name = folder_name.unwrap_or_else(|| "A folder".to_string());
-                self.set_status_error(format!("Cannot move {name} into its own subfolder"));
+                self.set_status_error(format!("Cannot move {name} into its own subfolder"), cx);
             }
             Err(FolderMoveError::TooDeep) => {
-                self.set_status_error(format!(
-                    "Folder nesting cannot exceed {MAX_FOLDER_DEPTH} levels"
-                ));
+                self.set_status_error(
+                    format!("Folder nesting cannot exceed {MAX_FOLDER_DEPTH} levels"),
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -1008,7 +1188,7 @@ impl Shelfmark {
     fn remove_from_folder(&mut self, path: &Path, folder_id: u64, cx: &mut Context<Self>) {
         self.store.library.remove_file_from_folder(path, folder_id);
         let result = self.store.save_library();
-        self.report_save(result, "library");
+        self.report_save(result, "library", cx);
         cx.notify();
     }
 
@@ -1098,7 +1278,7 @@ impl Shelfmark {
             &mut self.expanded_folders,
         ) {
             let result = self.store.save_library();
-            self.report_save(result, "library");
+            self.report_save(result, "library", cx);
         }
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -1127,7 +1307,7 @@ impl Shelfmark {
             self.inline_folder_edit = None;
         }
         let result = self.store.save_library();
-        self.report_save(result, "library");
+        self.report_save(result, "library", cx);
         cx.notify();
     }
 
@@ -1176,7 +1356,7 @@ impl Shelfmark {
                 folder.name = name;
             }
             let result = self.store.save_library();
-            self.report_save(result, "library");
+            self.report_save(result, "library", cx);
         }
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -1206,13 +1386,13 @@ impl Shelfmark {
         };
         let path = canonical_path(&path);
         let Ok(content) = fs::read_to_string(&path) else {
-            self.set_status_error(format!("Could not read {}", path.display()));
+            self.set_status_error(format!("Could not read {}", path.display()), cx);
             cx.notify();
             return;
         };
         self.store.library.relocate_file(&old_path, &path);
         let result = self.store.save_library();
-        self.report_save(result, "library");
+        self.report_save(result, "library", cx);
         let index = self.active;
         if let Some(doc) = self.docs.get_mut(index) {
             doc.path = path;
@@ -1231,8 +1411,10 @@ impl Shelfmark {
         }
         self.refresh_doc_preview(index, cx);
         self.ensure_preview_state(index, cx);
-        self.persist_session();
-        self.set_status(format!("Located {title}"));
+        self.persist_session(cx);
+        self.sync_watchers();
+        self.ensure_fallback(cx);
+        self.set_status(format!("Located {title}"), cx);
         window.refresh();
         cx.notify();
     }
@@ -1328,7 +1510,7 @@ impl Shelfmark {
     fn action_next(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
         if self.docs.len() > 1 {
             self.active = (self.active + 1) % self.docs.len();
-            self.persist_session();
+            self.persist_session(cx);
             cx.notify();
         }
     }
@@ -1336,7 +1518,7 @@ impl Shelfmark {
     fn action_prev(&mut self, _: &PreviousTab, _: &mut Window, cx: &mut Context<Self>) {
         if self.docs.len() > 1 {
             self.active = (self.active + self.docs.len() - 1) % self.docs.len();
-            self.persist_session();
+            self.persist_session(cx);
             cx.notify();
         }
     }
@@ -1428,7 +1610,9 @@ impl Shelfmark {
             .iter()
             .position(|doc| doc.path == keep)
             .unwrap_or(0);
-        self.persist_session();
+        self.persist_session(cx);
+        self.sync_watchers();
+        self.ensure_fallback(cx);
         cx.notify();
     }
 
@@ -1459,7 +1643,7 @@ impl Shelfmark {
             .files
             .retain(|file| file.path != action.path);
         let result = self.store.save_library();
-        self.report_save(result, "library");
+        self.report_save(result, "library", cx);
         for index in (0..self.docs.len()).rev() {
             if self.docs[index].path == action.path && !self.docs[index].is_dirty() {
                 self.docs.remove(index);
@@ -1468,7 +1652,9 @@ impl Shelfmark {
         if self.active >= self.docs.len() {
             self.active = self.docs.len().saturating_sub(1);
         }
-        self.persist_session();
+        self.persist_session(cx);
+        self.sync_watchers();
+        self.ensure_fallback(cx);
         cx.notify();
     }
 
@@ -1504,12 +1690,12 @@ impl Shelfmark {
     fn action_open_logs(&mut self, _: &OpenLogs, _: &mut Window, cx: &mut Context<Self>) {
         let dir = crate::logging::log_dir();
         if !dir.is_dir() {
-            self.set_status_error(format!("Logs are not available yet ({})", dir.display()));
+            self.set_status_error(format!("Logs are not available yet ({})", dir.display()), cx);
             cx.notify();
             return;
         }
         if let Err(error) = std::process::Command::new("open").arg(&dir).spawn() {
-            self.set_status_error(format!("Could not open logs: {error}"));
+            self.set_status_error(format!("Could not open logs: {error}"), cx);
             cx.notify();
         }
     }
@@ -1545,16 +1731,16 @@ impl Shelfmark {
         }
     }
 
-    fn persist_sidebar_width(&mut self) {
+    fn persist_sidebar_width(&mut self, cx: &mut Context<Self>) {
         if (self.store.settings.sidebar_width - self.sidebar_width).abs() > 0.01 {
             self.store.settings.sidebar_width = self.sidebar_width;
-            self.persist_settings();
+            self.persist_settings(cx);
         }
     }
 
     fn reset_sidebar_width(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.set_sidebar_width(SIDEBAR_DEFAULT_WIDTH, window, cx);
-        self.persist_sidebar_width();
+        self.persist_sidebar_width(cx);
     }
 }
 
@@ -1648,6 +1834,74 @@ fn commit_folder_draft(
     true
 }
 
+/// What the disk says about an open document right now.
+#[derive(Clone, Copy, Debug)]
+struct DiskObservation<'a> {
+    exists: bool,
+    /// `None` when the caller skipped the read (nothing looked changed) or the
+    /// read failed.
+    content: Option<&'a str>,
+    /// Whether the modification time differs from the one the tab last saw.
+    modified_changed: bool,
+}
+
+/// What the app should do about an open document after inspecting its file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiskChange {
+    /// Nothing to do.
+    Unchanged,
+    /// The file is gone.
+    Missing,
+    /// The tab is clean, so it can adopt the new contents.
+    Reload,
+    /// The tab has unsaved edits or is in Edit mode: flag it, never overwrite.
+    External,
+}
+
+/// Decides what an open tab does about an on-disk change.
+///
+/// Unsaved local edits and Edit mode are always preserved: an external change
+/// only raises the banner. A dirty tab is never reloaded, even when its saved
+/// copy would otherwise be replaced.
+fn classify_disk_change(
+    missing: bool,
+    dirty: bool,
+    edit_mode: bool,
+    current: &str,
+    observed: DiskObservation<'_>,
+) -> DiskChange {
+    if !observed.exists {
+        return if missing {
+            DiskChange::Unchanged
+        } else {
+            DiskChange::Missing
+        };
+    }
+    if !missing && !observed.modified_changed {
+        return DiskChange::Unchanged;
+    }
+    let Some(content) = observed.content else {
+        // Present but unreadable; keep the old state and retry later.
+        return DiskChange::Unchanged;
+    };
+    if content == current {
+        return DiskChange::Unchanged;
+    }
+    if dirty || edit_mode {
+        DiskChange::External
+    } else {
+        DiskChange::Reload
+    }
+}
+
+/// Whether the library on disk differs from the one in memory. The app's own
+/// saves serialize identically, so their watcher events are ignored.
+fn library_changed(library: &Library, on_disk: &[u8]) -> bool {
+    match serde_json::to_vec_pretty(library) {
+        Ok(current) => current != on_disk,
+        Err(_) => false,
+    }
+}
 fn tint_index(key: &str) -> usize {
     key.bytes().fold(0usize, |acc, byte| {
         acc.wrapping_mul(31).wrapping_add(byte as usize)
@@ -1674,7 +1928,7 @@ impl Render for Shelfmark {
         platform::set_unsaved(self.docs.iter().any(|doc| doc.is_dirty()));
         if self.sidebar_resizing && !cx.has_active_drag() {
             self.sidebar_resizing = false;
-            self.persist_sidebar_width();
+            self.persist_sidebar_width(cx);
         }
         if !cx.has_active_drag()
             && (self.dragging_folder.is_some()
@@ -1774,8 +2028,8 @@ impl Render for Shelfmark {
 #[cfg(test)]
 mod tests {
     use super::{
-        InlineFolderEdit, active_after_removal, cancel_folder_draft, commit_folder_draft,
-        content::preview_markdown,
+        DiskChange, DiskObservation, InlineFolderEdit, active_after_removal, cancel_folder_draft,
+        classify_disk_change, commit_folder_draft, content::preview_markdown, library_changed,
     };
     use crate::links::is_markdown;
     use crate::store::Library;
@@ -1905,6 +2159,105 @@ mod tests {
         }
         assert!(!is_markdown(Path::new("a.txt")));
         assert!(!is_markdown(Path::new("a.png")));
+    }
+
+    fn observed<'a>(content: Option<&'a str>) -> DiskObservation<'a> {
+        DiskObservation {
+            exists: true,
+            content,
+            modified_changed: true,
+        }
+    }
+
+    #[test]
+    fn an_untouched_file_is_unchanged() {
+        let observation = DiskObservation {
+            exists: true,
+            content: None,
+            modified_changed: false,
+        };
+        assert_eq!(
+            classify_disk_change(false, false, false, "same", observation),
+            DiskChange::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_missing_file_is_reported_once() {
+        let gone = DiskObservation {
+            exists: false,
+            content: None,
+            modified_changed: true,
+        };
+        assert_eq!(
+            classify_disk_change(false, false, false, "", gone),
+            DiskChange::Missing
+        );
+        assert_eq!(
+            classify_disk_change(true, false, false, "", gone),
+            DiskChange::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_clean_tab_reloads_external_edits() {
+        assert_eq!(
+            classify_disk_change(false, false, false, "old", observed(Some("new"))),
+            DiskChange::Reload
+        );
+    }
+
+    #[test]
+    fn a_dirty_tab_never_reloads_external_edits() {
+        assert_eq!(
+            classify_disk_change(false, true, false, "local", observed(Some("new"))),
+            DiskChange::External
+        );
+    }
+
+    #[test]
+    fn an_edit_mode_tab_never_reloads_external_edits() {
+        assert_eq!(
+            classify_disk_change(false, false, true, "local", observed(Some("new"))),
+            DiskChange::External
+        );
+    }
+
+    #[test]
+    fn identical_bytes_are_unchanged_even_after_a_save() {
+        assert_eq!(
+            classify_disk_change(false, true, false, "same", observed(Some("same"))),
+            DiskChange::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_recreated_file_reloads_or_keeps_identical_bytes() {
+        assert_eq!(
+            classify_disk_change(true, false, false, "gone", observed(Some("back"))),
+            DiskChange::Reload
+        );
+        assert_eq!(
+            classify_disk_change(true, false, false, "same", observed(Some("same"))),
+            DiskChange::Unchanged
+        );
+    }
+
+    #[test]
+    fn an_unreadable_file_keeps_the_current_state() {
+        assert_eq!(
+            classify_disk_change(false, false, false, "old", observed(None)),
+            DiskChange::Unchanged
+        );
+    }
+
+    #[test]
+    fn own_library_writes_are_not_treated_as_external_changes() {
+        let mut library = Library::default();
+        library.create_folder(None);
+        let written = serde_json::to_vec_pretty(&library).unwrap();
+        assert!(!library_changed(&library, &written));
+        assert!(library_changed(&library, br#"{"next_id":9}"#));
     }
 
     #[test]
