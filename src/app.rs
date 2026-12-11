@@ -92,35 +92,128 @@ actions!(
     ]
 );
 
+/// Files larger than this skip rich preview rendering and open in Edit mode.
+/// The check runs on the loading executor, never on the UI thread.
+const MAX_PREVIEW_BYTES: u64 = 10 * 1024 * 1024;
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// 64-bit FNV-1a over the UTF-8 bytes. Used only as a change detector for the
+/// dirty flag, never for anything security-related.
+fn content_hash(content: &str) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS;
+    for byte in content.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// A compact replacement for keeping a second full copy of the document text:
+/// the hash of the bytes last written to disk and the hash of the live bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirtyMarker {
+    saved_hash: u64,
+    current_hash: u64,
+}
+
+impl DirtyMarker {
+    fn new(content: &str) -> Self {
+        Self::from_hash(content_hash(content))
+    }
+
+    fn from_hash(hash: u64) -> Self {
+        Self {
+            saved_hash: hash,
+            current_hash: hash,
+        }
+    }
+
+    fn update(&mut self, content: &str) {
+        self.current_hash = content_hash(content);
+    }
+
+    fn mark_saved(&mut self) {
+        self.saved_hash = self.current_hash;
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.saved_hash != self.current_hash
+    }
+}
+
+fn file_needs_plain_text(len: u64) -> bool {
+    len > MAX_PREVIEW_BYTES
+}
+
+/// Everything the UI needs from a file read off the UI thread.
+struct LoadedFile {
+    content: String,
+    /// FNV-1a of the loaded bytes, computed on the loading thread so the UI
+    /// thread never hashes a multi-megabyte document on open.
+    hash: u64,
+    modified: Option<SystemTime>,
+    oversized: bool,
+}
+
+fn load_document(path: &Path) -> Result<LoadedFile, String> {
+    let metadata = fs::metadata(path)
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
+    let oversized = file_needs_plain_text(metadata.len());
+    let content = fs::read_to_string(path)
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
+    Ok(LoadedFile {
+        modified: metadata.modified().ok(),
+        // Re-check the real length: the file may have grown since metadata.
+        oversized: oversized || file_needs_plain_text(content.len() as u64),
+        hash: content_hash(&content),
+        content,
+    })
+}
+
 struct Document {
     path: PathBuf,
     title: SharedString,
+    /// The one canonical copy of the document text.
     content: String,
-    /// Markdown handed to the preview text view exactly as written.
-    preview: SharedString,
-    /// Parsed preview state, kept for the lifetime of the tab so switching
-    /// tabs never reparses the document or paints a blank frame.
+    dirty: DirtyMarker,
+    /// Bumped whenever `content` changes; async preview work only applies when
+    /// it still matches the revision it was started from.
+    revision: u64,
+    loading: bool,
+    /// Unique id of the in-flight load, so a stale completion cannot apply to a
+    /// closed or reloaded tab.
+    load_id: u64,
+    load_task: Option<Task<()>>,
+    /// The file is too large for rich preview rendering and opens in Edit mode.
+    preview_capped: bool,
+    /// Parsed preview state. Only the active Preview tab keeps one alive.
     preview_state: Option<Entity<TextViewState>>,
-    preview_revision: u64,
     preview_state_revision: u64,
+    preview_pending: bool,
+    preview_task: Option<Task<()>>,
     preview_scroll: ScrollHandle,
-    saved_content: String,
     mode: ViewMode,
     editor: Option<Entity<EditorState>>,
     editor_subscription: Option<Subscription>,
     modified: Option<SystemTime>,
     external_change: bool,
     missing: bool,
+    /// Opened from the saved session: a failed load marks the tab missing
+    /// instead of removing it.
+    restored: bool,
 }
 
 impl Document {
     fn is_dirty(&self) -> bool {
-        self.content != self.saved_content
+        self.dirty.is_dirty()
     }
 
-    fn refresh_preview(&mut self) {
-        self.preview = content::preview_markdown(&self.content);
-        self.preview_revision = self.preview_revision.wrapping_add(1);
+    fn set_content(&mut self, content: String) {
+        self.content = content;
+        self.dirty.update(&self.content);
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
@@ -191,6 +284,7 @@ pub struct Shelfmark {
     _window_bounds_subscription: Subscription,
     _window_activation_subscription: Subscription,
     _window_appearance_subscription: Subscription,
+    next_load_id: u64,
 }
 
 /// Delay before a queued session write runs. Keeping it off the tab-switch
@@ -276,7 +370,7 @@ impl Shelfmark {
         let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.sync_watchers();
-                this.refresh_from_disk(cx);
+                this.refresh_from_disk(Some(window), cx);
             }
         });
         let appearance_subscription = cx.observe_window_appearance(window, |this, window, cx| {
@@ -346,6 +440,7 @@ impl Shelfmark {
             _window_bounds_subscription: bounds_subscription,
             _window_activation_subscription: activation_subscription,
             _window_appearance_subscription: appearance_subscription,
+            next_load_id: 0,
         };
 
         app.restore_session(window, cx);
@@ -363,13 +458,13 @@ impl Shelfmark {
         app.drain_platform_events(window, cx);
         app.ensure_fallback(cx);
 
-        app.watcher_task = cx.spawn(async move |this, cx| {
+        app.watcher_task = cx.spawn_in(window, async move |this, cx| {
             while watch_receiver.recv().await.is_ok() {
                 // A save can emit several events; one refresh per burst.
                 cx.background_executor().timer(WATCH_DEBOUNCE).await;
                 while watch_receiver.try_recv().is_ok() {}
                 if this
-                    .update(cx, |this, cx| this.refresh_from_disk(cx))
+                    .update_in(cx, |this, window, cx| this.refresh_from_disk(Some(window), cx))
                     .is_err()
                 {
                     break;
@@ -492,10 +587,6 @@ impl Shelfmark {
         let mut restored = Vec::new();
         for (index, path) in self.store.session.files.clone().into_iter().enumerate() {
             let path = canonical_path(&path);
-            let (content, missing) = match fs::read_to_string(&path) {
-                Ok(content) => (content, false),
-                Err(_) => (String::new(), true),
-            };
             let mode = self
                 .store
                 .session
@@ -507,24 +598,28 @@ impl Shelfmark {
                 .file_stem()
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| "Untitled".into());
-            let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
-            let preview = content::preview_markdown(&content);
             restored.push(Document {
-                path: path.clone(),
+                path,
                 title: title.into(),
-                content: content.clone(),
-                preview,
+                content: String::new(),
+                dirty: DirtyMarker::new(""),
+                revision: 0,
+                loading: true,
+                load_id: 0,
+                load_task: None,
+                preview_capped: false,
                 preview_state: None,
-                preview_revision: 0,
                 preview_state_revision: 0,
+                preview_pending: false,
+                preview_task: None,
                 preview_scroll: ScrollHandle::new(),
-                saved_content: content,
                 mode,
                 editor: None,
                 editor_subscription: None,
-                modified,
+                modified: None,
                 external_change: false,
-                missing,
+                missing: false,
+                restored: true,
             });
         }
 
@@ -541,12 +636,7 @@ impl Shelfmark {
         }
 
         for index in 0..self.docs.len() {
-            if !self.docs[index].missing {
-                self.ensure_preview_state(index, cx);
-            }
-            if self.docs[index].mode == ViewMode::Edit && !self.docs[index].missing {
-                self.attach_editor(index, window, cx);
-            }
+            self.start_load(index, window, cx);
         }
 
         cx.notify();
@@ -585,54 +675,211 @@ impl Shelfmark {
         result.is_err()
     }
 
-    /// Creates the tab's parsed preview state ahead of time. The state entity
-    /// lives with the tab, so activating it later reuses the parsed document
-    /// instead of starting from empty and reparsing in the background.
-    fn ensure_preview_state(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(doc) = self.docs.get(index) else {
-            return;
-        };
-        if doc.preview_state.is_some() {
-            return;
-        }
-        let preview = doc.preview.clone();
-        let state = cx.new(|cx| TextViewState::markdown(preview.as_ref(), cx));
-        cx.observe(&state, |_, _, cx| cx.notify()).detach();
-        if let Some(doc) = self.docs.get_mut(index) {
-            doc.preview_state = Some(state);
-            doc.preview_state_revision = doc.preview_revision;
-        }
-    }
+    // MARK: - Async loading & preview
 
-    /// Updates the tab's preview source and, in Preview mode, hands the new
-    /// text to its persistent text view state. Edits made in Edit mode are
-    /// transformed when the tab returns to Preview.
-    fn refresh_doc_preview(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// Starts reading the tab's file on the background executor. The tab shows
+    /// a loading skeleton until the result arrives on the UI thread.
+    fn start_load(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.docs.get_mut(index) else {
             return;
         };
-        if doc.mode != ViewMode::Preview {
-            return;
-        }
-        doc.refresh_preview();
-        self.sync_preview_state(index, cx);
+        let path = doc.path.clone();
+        self.next_load_id = self.next_load_id.wrapping_add(1);
+        let load_id = self.next_load_id;
+        doc.loading = true;
+        doc.load_id = load_id;
+        doc.missing = false;
+        doc.load_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let request = path.clone();
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { load_document(&request) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_load(path, load_id, loaded, window, cx);
+            });
+        }));
     }
 
-    fn sync_preview_state(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn finish_load(
+        &mut self,
+        path: PathBuf,
+        load_id: u64,
+        loaded: Result<LoadedFile, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A closed tab or a newer reload bumped the id; never apply stale text.
+        let Some(index) = self
+            .docs
+            .iter()
+            .position(|doc| doc.path == path && doc.load_id == load_id)
+        else {
+            return;
+        };
+        let loaded = match loaded {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                if self.docs[index].restored {
+                    // Restored tabs stay around so the user can locate the file.
+                    // The tab renders its own "File not found" state, so a toast
+                    // at launch for every missing session file would be noise.
+                    let doc = &mut self.docs[index];
+                    doc.loading = false;
+                    doc.load_task = None;
+                    doc.missing = true;
+                    cx.notify();
+                    return;
+                }
+                self.docs.remove(index);
+                self.set_status_error(error, cx);
+                let active = active_after_removal(self.active, index, self.docs.len());
+                self.active = active;
+                self.persist_session(cx);
+                // The revealed tab may have released its view while inactive.
+                self.activate(active, window, cx);
+                cx.notify();
+                return;
+            }
+        };
+
+        let LoadedFile {
+            content,
+            hash,
+            modified,
+            oversized,
+        } = loaded;
+        let title = self.docs[index].title.clone();
+        {
+            let doc = &mut self.docs[index];
+            doc.dirty = DirtyMarker::from_hash(hash);
+            doc.content = content;
+            doc.revision = doc.revision.wrapping_add(1);
+            doc.loading = false;
+            doc.load_task = None;
+            doc.modified = modified;
+            doc.missing = false;
+            doc.external_change = false;
+            doc.preview_capped = oversized;
+            doc.preview_state = None;
+            doc.preview_state_revision = 0;
+            doc.preview_pending = false;
+            doc.preview_task = None;
+            if oversized {
+                doc.mode = ViewMode::Edit;
+            }
+        }
+
+        // Restored tabs are listed in the session, not necessarily the library;
+        // only an interactive open adds the file to the library.
+        if !self.docs[index].restored {
+            self.store.library.ensure_file(&path);
+            let result = self.store.save_library();
+            self.report_save(result, "library", cx);
+        }
+        self.persist_session(cx);
+        self.sync_watchers();
+        self.ensure_fallback(cx);
+
+        if index == self.active {
+            if oversized {
+                self.set_status(
+                    format!(
+                        "{title} is larger than 10 MB — opened in Edit mode; preview disabled"
+                    ),
+                    cx,
+                );
+            }
+            self.show_active_view(index, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Builds what the active tab's mode needs: an editor in Edit mode or the
+    /// parsed preview in Preview mode. Only the active tab holds either.
+    fn show_active_view(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.docs.get(index) else {
             return;
         };
-        if doc.mode != ViewMode::Preview || doc.preview_state_revision == doc.preview_revision {
+        if doc.loading || doc.missing {
             return;
         }
-        let Some(state) = doc.preview_state.clone() else {
+        match doc.mode {
+            ViewMode::Edit => self.attach_editor(index, window, cx),
+            ViewMode::Preview => self.start_preview(index, window, cx),
+        }
+    }
+
+    /// Transforms the canonical text on the background executor, then creates
+    /// the parsed state on the UI thread. Only the active Preview tab holds one.
+    fn start_preview(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index != self.active {
+            return;
+        }
+        let Some(doc) = self.docs.get_mut(index) else {
             return;
         };
-        let preview = doc.preview.clone();
-        let revision = doc.preview_revision;
-        state.update(cx, |state, cx| state.set_text(preview.as_ref(), cx));
-        if let Some(doc) = self.docs.get_mut(index) {
-            doc.preview_state_revision = revision;
+        if doc.mode != ViewMode::Preview || doc.loading || doc.missing || doc.preview_capped {
+            return;
+        }
+        let revision = doc.revision;
+        if doc.preview_state_revision == revision
+            && (doc.preview_state.is_some() || doc.preview_pending)
+        {
+            return;
+        }
+        let path = doc.path.clone();
+        let content = doc.content.clone();
+        doc.preview_pending = true;
+        doc.preview_state = None;
+        doc.preview_state_revision = revision;
+        doc.preview_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let preview = cx
+                .background_executor()
+                .spawn(async move { content::preview_markdown(&content) })
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.finish_preview(&path, revision, preview, cx);
+            });
+        }));
+    }
+
+    fn finish_preview(
+        &mut self,
+        path: &Path,
+        revision: u64,
+        preview: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .docs
+            .iter()
+            .position(|doc| doc.path == path && doc.revision == revision)
+        else {
+            return;
+        };
+        if index != self.active || self.docs[index].mode != ViewMode::Preview {
+            return;
+        }
+        let state = cx.new(|cx| TextViewState::markdown(preview.as_ref(), cx));
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        let doc = &mut self.docs[index];
+        doc.preview_state = Some(state);
+        doc.preview_state_revision = revision;
+        doc.preview_pending = false;
+        doc.preview_task = None;
+        cx.notify();
+    }
+
+    /// Drops the parsed preview of every tab except `keep`. Inactive tabs carry
+    /// no preview state, which is where most of the per-tab memory went.
+    fn release_inactive_previews(&mut self, keep: usize) {
+        for (index, doc) in self.docs.iter_mut().enumerate() {
+            if index != keep {
+                doc.preview_state = None;
+                doc.preview_pending = false;
+                doc.preview_task = None;
+            }
         }
     }
 
@@ -648,31 +895,16 @@ impl Shelfmark {
         cx.notify();
     }
 
-    fn open_path(&mut self, path: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
+    fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let path = canonical_path(&path);
         if let Some(index) = self.docs.iter().position(|doc| doc.path == path) {
-            self.active = index;
-            self.persist_session(cx);
-            cx.notify();
+            self.activate(index, window, cx);
             return;
         }
-
-        let content = match fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(error) => {
-                self.set_status_error(format!("Could not open {}: {error}", path.display()), cx);
-                cx.notify();
-                return;
-            }
-        };
-
         let title = path
             .file_stem()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| "Untitled".into());
-        let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
-        let preview = content::preview_markdown(&content);
-
         self.store.library.ensure_file(&path);
         let result = self.store.save_library();
         self.report_save(result, "library", cx);
@@ -680,23 +912,31 @@ impl Shelfmark {
         self.docs.push(Document {
             path,
             title: title.into(),
-            content: content.clone(),
-            preview,
+            content: String::new(),
+            dirty: DirtyMarker::new(""),
+            revision: 0,
+            loading: true,
+            load_id: 0,
+            load_task: None,
+            preview_capped: false,
             preview_state: None,
-            preview_revision: 0,
             preview_state_revision: 0,
+            preview_pending: false,
+            preview_task: None,
             preview_scroll: ScrollHandle::new(),
-            saved_content: content,
             mode: ViewMode::Preview,
             editor: None,
             editor_subscription: None,
-            modified,
+            modified: None,
             external_change: false,
             missing: false,
+            restored: false,
         });
         let index = self.docs.len() - 1;
-        self.ensure_preview_state(index, cx);
-        self.active = index;
+        // Switching to the placeholder releases the previous tab's parsed
+        // preview, just like any other tab switch.
+        self.activate(index, window, cx);
+        self.start_load(index, window, cx);
         self.persist_session(cx);
         self.sync_watchers();
         self.ensure_fallback(cx);
@@ -707,7 +947,7 @@ impl Shelfmark {
         cx.notify();
     }
 
-    fn close_tab_at(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn close_tab_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.docs.len() {
             return;
         }
@@ -717,10 +957,13 @@ impl Shelfmark {
         self.sync_watchers();
         self.ensure_fallback(cx);
         platform::set_unsaved(self.docs.iter().any(|doc| doc.is_dirty()));
+        // Closing may reveal a tab whose preview/editor was released while it
+        // was inactive, so rebuild whatever the new active tab needs.
+        self.activate(self.active, window, cx);
         cx.notify();
     }
 
-    fn request_close(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn request_close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.docs.get(index) else {
             return;
         };
@@ -728,11 +971,11 @@ impl Shelfmark {
             self.pending_close = Some(doc.path.clone());
             cx.notify();
         } else {
-            self.close_tab_at(index, cx);
+            self.close_tab_at(index, window, cx);
         }
     }
 
-    fn close_pending(&mut self, save: bool, cx: &mut Context<Self>) {
+    fn close_pending(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.pending_close.take() else {
             return;
         };
@@ -742,15 +985,20 @@ impl Shelfmark {
         if save && !self.save_at(index, cx) {
             return;
         }
-        self.close_tab_at(index, cx);
+        self.close_tab_at(index, window, cx);
     }
 
-    fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.docs.len() && index != self.active {
+    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.docs.len() {
+            return;
+        }
+        if index != self.active {
             self.active = index;
             self.persist_session(cx);
-            cx.notify();
         }
+        self.release_inactive_previews(index);
+        self.show_active_view(index, window, cx);
+        cx.notify();
     }
 
     // MARK: - Editing
@@ -759,7 +1007,6 @@ impl Shelfmark {
         if index >= self.docs.len() || self.docs[index].editor.is_some() {
             return;
         }
-        let path = self.docs[index].path.clone();
         let content = self.docs[index].content.clone();
 
         let editor = cx.new(|cx| {
@@ -774,9 +1021,14 @@ impl Shelfmark {
             cx.subscribe_in(&editor, window, move |this, editor, event, _window, cx| {
                 if matches!(event, InputEvent::Change) {
                     let value = editor.read(cx).value().to_string();
-                    if let Some(index) = this.docs.iter().position(|doc| doc.path == path) {
-                        this.docs[index].content = value;
-                        this.refresh_doc_preview(index, cx);
+                    // Match on the editor entity: a located file changes its
+                    // path, so the path captured here would go stale.
+                    if let Some(index) = this
+                        .docs
+                        .iter()
+                        .position(|doc| doc.editor.as_ref() == Some(editor))
+                    {
+                        this.docs[index].set_content(value);
                     }
                     platform::set_unsaved(this.docs.iter().any(|doc| doc.is_dirty()));
                     this.ensure_fallback(cx);
@@ -793,7 +1045,8 @@ impl Shelfmark {
     fn detach_editor(&mut self, index: usize, cx: &App) {
         if let Some(doc) = self.docs.get_mut(index) {
             if let Some(editor) = &doc.editor {
-                doc.content = editor.read(cx).value().to_string();
+                let value = editor.read(cx).value().to_string();
+                doc.set_content(value);
             }
             doc.editor = None;
             doc.editor_subscription = None;
@@ -815,16 +1068,24 @@ impl Shelfmark {
         let Some(doc) = self.docs.get_mut(self.active) else {
             return;
         };
-        if doc.mode == mode {
+        if doc.mode == mode || doc.loading {
+            return;
+        }
+        if mode == ViewMode::Preview && doc.preview_capped {
+            self.set_status("Preview is disabled for files larger than 10 MB", cx);
+            cx.notify();
             return;
         }
         doc.mode = mode;
+        doc.preview_state = None;
+        doc.preview_pending = false;
+        doc.preview_task = None;
         let index = self.active;
         match mode {
             ViewMode::Edit => self.attach_editor(index, window, cx),
             ViewMode::Preview => {
                 self.detach_editor(index, cx);
-                self.refresh_doc_preview(index, cx);
+                self.start_preview(index, window, cx);
             }
         }
         self.persist_session(cx);
@@ -840,14 +1101,22 @@ impl Shelfmark {
         let Some(doc) = self.docs.get_mut(index) else {
             return false;
         };
+        // Never write a placeholder before its file has been read.
+        if doc.loading {
+            let title = doc.title.clone();
+            self.set_status(format!("{title} is still loading — nothing to save yet"), cx);
+            cx.notify();
+            return true;
+        }
         let title = doc.title.clone();
         if let Some(editor) = &doc.editor {
             doc.content = editor.read(cx).value().to_string();
         }
+        doc.dirty.update(&doc.content);
         let path = doc.path.clone();
         let (saved, message) = match atomic_write(&path, doc.content.as_bytes()) {
             Ok(()) => {
-                doc.saved_content = doc.content.clone();
+                doc.dirty.mark_saved();
                 doc.modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
                 doc.external_change = false;
                 doc.missing = false;
@@ -897,8 +1166,8 @@ impl Shelfmark {
             return;
         };
         if let Some(doc) = self.docs.get_mut(index) {
-            doc.content = content.clone();
-            doc.saved_content = content.clone();
+            doc.set_content(content.clone());
+            doc.dirty.mark_saved();
             doc.external_change = false;
             doc.modified = fs::metadata(path).and_then(|meta| meta.modified()).ok();
             if let Some(editor) = &doc.editor {
@@ -907,7 +1176,9 @@ impl Shelfmark {
                 });
             }
         }
-        self.refresh_doc_preview(index, cx);
+        if index == self.active && self.docs[index].mode == ViewMode::Preview {
+            self.start_preview(index, window, cx);
+        }
         platform::set_unsaved(self.docs.iter().any(|doc| doc.is_dirty()));
         self.ensure_fallback(cx);
         cx.notify();
@@ -971,18 +1242,22 @@ impl Shelfmark {
 
     /// Refreshes open documents and the library when the filesystem reports a
     /// change, then keeps the fallback timer up to date.
-    fn refresh_from_disk(&mut self, cx: &mut Context<Self>) {
-        self.refresh_documents_from_disk(cx);
+    fn refresh_from_disk(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.refresh_documents_from_disk(window, cx);
         self.reload_library_if_changed(cx);
         self.ensure_fallback(cx);
     }
 
-    fn refresh_documents_from_disk(&mut self, cx: &mut Context<Self>) {
+    fn refresh_documents_from_disk(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let mut changed = false;
-        let mut preview_changed = Vec::new();
-        let mut present_again = Vec::new();
-
         for index in 0..self.docs.len() {
+            if self.docs[index].loading {
+                continue;
+            }
             let path = self.docs[index].path.clone();
             let metadata = fs::metadata(&path);
             let exists = metadata.is_ok();
@@ -1011,7 +1286,6 @@ impl Shelfmark {
             if was_missing && exists && change != DiskChange::Missing {
                 doc.missing = false;
                 changed = true;
-                present_again.push(index);
             }
             match change {
                 DiskChange::Missing => {
@@ -1035,24 +1309,24 @@ impl Shelfmark {
                     let Some(content) = content else {
                         continue;
                     };
-                    doc.content = content.clone();
-                    doc.saved_content = content;
+                    doc.set_content(content);
+                    doc.dirty.mark_saved();
                     doc.external_change = false;
                     doc.modified = modified;
-                    doc.refresh_preview();
                     changed = true;
-                    preview_changed.push(index);
                 }
             }
         }
-
-        for index in present_again {
-            self.ensure_preview_state(index, cx);
-        }
-        for index in preview_changed {
-            self.sync_preview_state(index, cx);
-        }
         if changed {
+            // A reappeared or externally replaced file may have left the active
+            // tab without the view its mode needs (missing tabs build nothing).
+            let active_ready = self
+                .docs
+                .get(self.active)
+                .is_some_and(|doc| !doc.missing && !doc.loading);
+            if active_ready && let Some(window) = window {
+                self.show_active_view(self.active, window, cx);
+            }
             cx.notify();
         }
     }
@@ -1105,7 +1379,7 @@ impl Shelfmark {
                 cx.background_executor().timer(FALLBACK_INTERVAL).await;
                 let needed = this
                     .update(cx, |this, cx| {
-                        this.refresh_from_disk(cx);
+                        this.refresh_from_disk(None, cx);
                         this.needs_fallback()
                     })
                     .unwrap_or(false);
@@ -1402,18 +1676,24 @@ impl Shelfmark {
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| "Untitled".into())
                 .into();
-            doc.content = content.clone();
-            doc.saved_content = content;
+            doc.set_content(content.clone());
+            doc.dirty.mark_saved();
             doc.modified = fs::metadata(&doc.path)
                 .and_then(|meta| meta.modified())
                 .ok();
             doc.missing = false;
+            if let Some(editor) = &doc.editor {
+                editor.update(cx, |state, cx| {
+                    state.set_value(content, window, cx);
+                });
+            }
         }
-        self.refresh_doc_preview(index, cx);
-        self.ensure_preview_state(index, cx);
         self.persist_session(cx);
         self.sync_watchers();
         self.ensure_fallback(cx);
+        // Clearing `missing` reveals the tab; rebuild whichever view it needs
+        // (an Edit tab may have no editor attached while it was missing).
+        self.show_active_view(index, window, cx);
         self.set_status(format!("Located {title}"), cx);
         window.refresh();
         cx.notify();
@@ -1501,25 +1781,25 @@ impl Shelfmark {
         self.save_active(cx);
     }
 
-    fn action_close(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn action_close(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         if !self.docs.is_empty() {
-            self.request_close(self.active, cx);
+            self.request_close(self.active, window, cx);
         }
     }
 
-    fn action_next(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn action_next(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.docs.len() > 1 {
-            self.active = (self.active + 1) % self.docs.len();
-            self.persist_session(cx);
-            cx.notify();
+            self.activate((self.active + 1) % self.docs.len(), window, cx);
         }
     }
 
-    fn action_prev(&mut self, _: &PreviousTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn action_prev(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.docs.len() > 1 {
-            self.active = (self.active + self.docs.len() - 1) % self.docs.len();
-            self.persist_session(cx);
-            cx.notify();
+            self.activate(
+                (self.active + self.docs.len() - 1) % self.docs.len(),
+                window,
+                cx,
+            );
         }
     }
 
@@ -1586,14 +1866,19 @@ impl Shelfmark {
         cx.notify();
     }
 
-    fn action_switch_tab(&mut self, action: &SwitchToTab, _: &mut Window, cx: &mut Context<Self>) {
-        self.activate(action.index, cx);
+    fn action_switch_tab(
+        &mut self,
+        action: &SwitchToTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate(action.index, window, cx);
     }
 
     fn action_close_others(
         &mut self,
         action: &CloseOtherTabs,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if action.index >= self.docs.len() {
@@ -1605,14 +1890,17 @@ impl Shelfmark {
                 self.docs.remove(index);
             }
         }
-        self.active = self
+        let active = self
             .docs
             .iter()
             .position(|doc| doc.path == keep)
             .unwrap_or(0);
+        self.active = active;
         self.persist_session(cx);
         self.sync_watchers();
         self.ensure_fallback(cx);
+        // The kept tab may have been inactive, so its view was released.
+        self.activate(active, window, cx);
         cx.notify();
     }
 
@@ -1635,7 +1923,7 @@ impl Shelfmark {
     fn action_remove_library_file(
         &mut self,
         action: &RemoveLibraryFile,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.store
@@ -1644,17 +1932,21 @@ impl Shelfmark {
             .retain(|file| file.path != action.path);
         let result = self.store.save_library();
         self.report_save(result, "library", cx);
+        let previous_active = self.docs.get(self.active).map(|doc| doc.path.clone());
         for index in (0..self.docs.len()).rev() {
             if self.docs[index].path == action.path && !self.docs[index].is_dirty() {
                 self.docs.remove(index);
             }
         }
-        if self.active >= self.docs.len() {
-            self.active = self.docs.len().saturating_sub(1);
-        }
+        // Keep the previously active tab active unless it was the one removed.
+        self.active = previous_active
+            .and_then(|path| self.docs.iter().position(|doc| doc.path == path))
+            .unwrap_or_else(|| self.active.min(self.docs.len().saturating_sub(1)));
         self.persist_session(cx);
         self.sync_watchers();
         self.ensure_fallback(cx);
+        // Closing the active tab reveals one whose view may need rebuilding.
+        self.activate(self.active, window, cx);
         cx.notify();
     }
 
@@ -2028,13 +2320,16 @@ impl Render for Shelfmark {
 #[cfg(test)]
 mod tests {
     use super::{
-        DiskChange, DiskObservation, InlineFolderEdit, active_after_removal, cancel_folder_draft,
-        classify_disk_change, commit_folder_draft, content::preview_markdown, library_changed,
+        DirtyMarker, DiskChange, DiskObservation, InlineFolderEdit, MAX_PREVIEW_BYTES,
+        active_after_removal, cancel_folder_draft, classify_disk_change, commit_folder_draft,
+        content::preview_markdown, content_hash, file_needs_plain_text, library_changed,
+        load_document,
     };
     use crate::links::is_markdown;
     use crate::store::Library;
     use crate::switcher::disambiguated_name;
     use std::collections::HashSet;
+    use std::fs;
     use std::path::Path;
 
     fn new_folder_draft(library: &mut Library, parent: Option<u64>) -> InlineFolderEdit {
@@ -2167,6 +2462,63 @@ mod tests {
             content,
             modified_changed: true,
         }
+    }
+
+    #[test]
+    fn content_hash_is_deterministic_and_byte_sensitive() {
+        assert_eq!(content_hash(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(content_hash("note"), content_hash("note"));
+        assert_ne!(content_hash("note"), content_hash("Note"));
+        assert_ne!(content_hash("note"), content_hash("note "));
+        assert_ne!(content_hash("a"), content_hash("b"));
+    }
+
+    #[test]
+    fn dirty_marker_tracks_edit_revert_save_and_reload() {
+        let mut marker = DirtyMarker::new("alpha");
+        assert!(!marker.is_dirty());
+
+        marker.update("alpha beta");
+        assert!(marker.is_dirty());
+
+        // Undo back to the text on disk clears the flag without a save.
+        marker.update("alpha");
+        assert!(!marker.is_dirty());
+
+        marker.update("alpha beta");
+        marker.mark_saved();
+        assert!(!marker.is_dirty());
+
+        // An external reload replaces the canonical text and the saved hash.
+        marker.update("gamma");
+        assert!(marker.is_dirty());
+        marker.mark_saved();
+        assert!(!marker.is_dirty());
+    }
+
+    #[test]
+    fn oversized_files_need_plain_text() {
+        assert!(!file_needs_plain_text(0));
+        assert!(!file_needs_plain_text(MAX_PREVIEW_BYTES));
+        assert!(file_needs_plain_text(MAX_PREVIEW_BYTES + 1));
+    }
+
+    #[test]
+    fn load_document_reads_text_and_reports_errors() {
+        let dir = std::env::temp_dir().join(format!("shelfmark-load-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.md");
+        fs::write(&path, "# hello").unwrap();
+
+        let loaded = load_document(&path).unwrap();
+        assert_eq!(loaded.content, "# hello");
+        assert_eq!(loaded.hash, content_hash("# hello"));
+        assert!(!loaded.oversized);
+        assert!(loaded.modified.is_some());
+
+        assert!(load_document(&dir.join("missing.md")).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Documents now load and build their preview off the UI thread, so opening a large file no longer freezes the window; a loading placeholder shows until the text is ready.
+- Only the active preview tab keeps a parsed document, and unsaved-change detection uses a hash instead of a second full copy of the text, roughly halving memory for many open tabs.
+- Files larger than 10 MB open in Edit mode with a status notice instead of parsing a rich preview.
+
 ### Added
 
 - A persistent recovery banner when `library.json` cannot be read, with **Restore Backup**, **Start Fresh…** (confirmed), and **Open Data Folder**. The unreadable file is never overwritten until the user chooses.
@@ -13,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `docs/PROCESS.md` documenting the development pipeline, definitions of ready and done, label taxonomy, and merge rules.
 - `scripts/setup-github.sh` to apply squash-only merges, automatic head-branch deletion, labels, and `main` branch protection idempotently.
 - Durable log at `~/Library/Logs/Shelfmark/shelfmark.log` with size-based rotation, a panic hook, and **Help > Open Logs**.
+- Unit tests for the content hash, dirty marker, oversized-file threshold, and off-thread loader.
 
 ### Fixed
 
