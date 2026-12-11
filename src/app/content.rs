@@ -296,6 +296,26 @@ impl Shelfmark {
                 .into_any_element();
         }
 
+        if doc.loading {
+            let title = doc.title.clone();
+            return div()
+                .id("loading-document")
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .bg(theme.tab_active)
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(extra.on_surface_variant)
+                        .child(format!("Loading {title}…")),
+                )
+                .into_any_element();
+        }
+
         match doc.mode {
             ViewMode::Preview => {
                 let mut code_block = StyleRefinement::default();
@@ -364,21 +384,91 @@ impl Shelfmark {
                     .with_dark(self.dark_mode);
 
                 let preview_state = doc.preview_state.clone();
-                let preview = match doc.preview_state.as_ref() {
-                    // Reuse the parsed document owned by the tab; switching
-                    // tabs never rebuilds or re-parses the preview.
-                    Some(state) => TextView::new(state),
-                    None => TextView::markdown(
-                        format!("preview-{}", doc.path.display()),
-                        doc.preview.clone(),
-                    ),
+                let body: AnyElement = match doc.preview_state.as_ref() {
+                    // The active Preview tab owns the only parsed state; it is
+                    // dropped when the tab goes inactive or switches to Edit.
+                    Some(state) => {
+                        let action_bg = extra.surface_low;
+                        let action_fg = extra.on_surface_variant;
+                        let action_hover = theme.foreground;
+                        let action_mono = cx.theme().mono_font_family.clone();
+                        let action_border = extra.outline_variant;
+                        TextView::new(state)
+                            .style(text_style)
+                            .text_size(px(self.font_size))
+                            .line_height(relative(1.65))
+                            .w_full()
+                            .selectable(true)
+                            .code_block_actions(move |code_block, _, _cx| {
+                                let lang = code_block
+                                    .lang()
+                                    .map(|value| value.to_string())
+                                    .unwrap_or_else(|| "code".to_string());
+                                let span = code_block.span.map(|span| span.start).unwrap_or(0);
+                                let code = code_block.code().to_string();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(action_bg)
+                                    .border_1()
+                                    .border_color(action_border)
+                                    .text_size(px(11.))
+                                    .child(
+                                        div()
+                                            .font_family(action_mono.clone())
+                                            .text_color(action_fg)
+                                            .child(lang),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("copy-code", span))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .cursor_pointer()
+                                            .text_color(action_fg)
+                                            .hover(|style| style.text_color(action_hover))
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    code.clone(),
+                                                ));
+                                            })
+                                            .child(Icon::new(IconName::Copy).with_size(px(12.)))
+                                            .child("Copy"),
+                                    )
+                            })
+                            .on_link_click(|url, _event, _window, cx| {
+                                let value = url.to_string();
+                                let scheme = value
+                                    .split_once(':')
+                                    .map(|(scheme, _)| scheme)
+                                    .unwrap_or("");
+                                if matches!(scheme, "http" | "https" | "mailto") {
+                                    cx.open_url(&value);
+                                } else if !value.starts_with('#') {
+                                    platform::enqueue_link(value);
+                                }
+                            })
+                            .into_any_element()
+                    }
+                    None => {
+                        let message = if doc.preview_capped {
+                            "Preview is disabled for files larger than 10 MB."
+                        } else {
+                            "Rendering preview…"
+                        };
+                        div()
+                            .py(px(24.))
+                            .text_size(px(12.5))
+                            .text_color(extra.on_surface_variant)
+                            .child(message)
+                            .into_any_element()
+                    }
                 };
-
-                let action_bg = extra.surface_low;
-                let action_fg = extra.on_surface_variant;
-                let action_hover = theme.foreground;
-                let action_mono = cx.theme().mono_font_family.clone();
-                let action_border = extra.outline_variant;
 
                 let scroll = div()
                     .id(("preview-scroll", self.active))
@@ -399,72 +489,7 @@ impl Shelfmark {
                             .text_size(px(self.font_size))
                             .line_height(relative(1.65))
                             .child(self.render_article_header(doc, cx))
-                            .child(
-                                preview
-                                    .style(text_style)
-                                    .text_size(px(self.font_size))
-                                    .line_height(relative(1.65))
-                                    .w_full()
-                                    .selectable(true)
-                                    .code_block_actions(move |code_block, _, _cx| {
-                                        let lang = code_block
-                                            .lang()
-                                            .map(|value| value.to_string())
-                                            .unwrap_or_else(|| "code".to_string());
-                                        let span =
-                                            code_block.span.map(|span| span.start).unwrap_or(0);
-                                        let code = code_block.code().to_string();
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .px(px(6.))
-                                            .py(px(2.))
-                                            .rounded(px(4.))
-                                            .bg(action_bg)
-                                            .border_1()
-                                            .border_color(action_border)
-                                            .text_size(px(11.))
-                                            .child(
-                                                div()
-                                                    .font_family(action_mono.clone())
-                                                    .text_color(action_fg)
-                                                    .child(lang),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(("copy-code", span))
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.))
-                                                    .cursor_pointer()
-                                                    .text_color(action_fg)
-                                                    .hover(|style| style.text_color(action_hover))
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(code.clone()),
-                                                        );
-                                                    })
-                                                    .child(
-                                                        Icon::new(IconName::Copy)
-                                                            .with_size(px(12.)),
-                                                    )
-                                                    .child("Copy"),
-                                            )
-                                    })
-                                    .on_link_click(|url, _event, _window, cx| {
-                                        let value = url.to_string();
-                                        let scheme = value
-                                            .split_once(':')
-                                            .map(|(scheme, _)| scheme)
-                                            .unwrap_or("");
-                                        if matches!(scheme, "http" | "https" | "mailto") {
-                                            cx.open_url(&value);
-                                        } else if !value.starts_with('#') {
-                                            platform::enqueue_link(value);
-                                        }
-                                    }),
-                            ),
+                            .child(body),
                     );
 
                 match preview_state {

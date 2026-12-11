@@ -13,13 +13,17 @@ impl Shelfmark {
             .map(|doc| display_path(&doc.path))
             .unwrap_or_else(|| "No file open".to_string());
         let active_path = doc.map(|doc| doc.path.clone());
-        let words = doc
-            .map(|doc| doc.content.split_whitespace().count())
-            .unwrap_or(0);
+        let words = match doc {
+            Some(doc) if !doc.loading && !doc.missing => doc.content.split_whitespace().count(),
+            _ => 0,
+        };
         let minutes = ((words as f32) / 200.0).ceil() as usize;
         let warning = match doc {
             Some(doc) if doc.missing => Some(("Missing · Locate file", IconName::CircleAlert)),
             Some(doc) if doc.external_change => Some(("Changed on disk", IconName::CircleCheck)),
+            Some(doc) if doc.preview_capped => {
+                Some(("Preview off · large file", IconName::CircleAlert))
+            }
             _ => None,
         };
 
@@ -82,19 +86,22 @@ impl Shelfmark {
                     .items_center()
                     .gap(px(12.))
                     .flex_shrink_0()
-                    .when(doc.is_some_and(|doc| !doc.missing), |this| {
-                        this.child(div().text_size(px(11.5)).child(format!(
-                            "{} words · {minutes} min read",
-                            format_count(words)
-                        )))
-                        .child(
-                            div()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_size(px(11.5))
-                                .child("UTF-8"),
-                        )
-                        .child(div().text_size(px(11.5)).child("GFM"))
-                    })
+                    .when(
+                        doc.is_some_and(|doc| !doc.missing && !doc.loading),
+                        |this| {
+                            this.child(div().text_size(px(11.5)).child(format!(
+                                "{} words · {minutes} min read",
+                                format_count(words)
+                            )))
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(px(11.5))
+                                    .child("UTF-8"),
+                            )
+                            .child(div().text_size(px(11.5)).child("GFM"))
+                        },
+                    )
                     .when_some(self.status.clone(), |this, status| {
                         this.child(
                             div()

@@ -35,6 +35,7 @@ impl Shelfmark {
         for (index, doc) in self.docs.iter().enumerate() {
             let active = index == self.active;
             let dirty = doc.is_dirty();
+            let loading = doc.loading;
             let tab_theme = theme;
             let tab_group = format!("doc-tab-{index}");
 
@@ -70,7 +71,9 @@ impl Shelfmark {
                     .when(!active, |this| {
                         this.hover(|style| style.bg(tab_theme.list_hover))
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| this.activate(index, cx)))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.activate(index, window, cx)),
+                    )
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |this, _, _, cx| this.request_close(index, cx)),
@@ -96,7 +99,15 @@ impl Shelfmark {
                             .truncate()
                             .child(self.tab_label(&doc.path)),
                     )
-                    .when(dirty, |this| {
+                    .when(loading, |this| {
+                        this.child(
+                            div()
+                                .size(px(5.))
+                                .rounded_full()
+                                .bg(tab_theme.muted_foreground.opacity(0.5)),
+                        )
+                    })
+                    .when(dirty && !loading, |this| {
                         this.child(
                             div()
                                 .size(px(5.))
@@ -204,44 +215,49 @@ impl Shelfmark {
             .gap(px(3.))
             .pl(px(8.))
             .pr(px(12.))
-            .when_some(self.active_doc().map(|doc| doc.mode), |this, mode| {
-                let (icon, label) = match mode {
-                    ViewMode::Preview => (IconName::Eye, "Switch to Edit (⌘E)"),
-                    ViewMode::Edit => (IconName::SquareTerminal, "Switch to Preview (⌘E)"),
-                };
-                this.child(
-                    icon_button(
-                        cx,
-                        "toggle-mode",
-                        icon,
-                        label,
-                        15.,
-                        26.,
-                        (extra.toolbar_icon, extra.toolbar_icon_hover),
-                    )
-                    .accessibility_label(label)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                        window.prevent_default();
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_mode(window, cx))),
-                )
-                .when(
-                    self.active_doc().map(|doc| doc.is_dirty()).unwrap_or(false),
-                    |this| {
-                        this.child(
-                            Button::new("save")
-                                .ghost()
-                                .small()
-                                .label("Save")
-                                .text_size(px(12.))
-                                .tooltip("Save (⌘S)")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.action_save(&SaveFile, window, cx)
-                                })),
+            .when_some(
+                self.active_doc()
+                    .filter(|doc| !doc.loading)
+                    .map(|doc| doc.mode),
+                |this, mode| {
+                    let (icon, label) = match mode {
+                        ViewMode::Preview => (IconName::Eye, "Switch to Edit (⌘E)"),
+                        ViewMode::Edit => (IconName::SquareTerminal, "Switch to Preview (⌘E)"),
+                    };
+                    this.child(
+                        icon_button(
+                            cx,
+                            "toggle-mode",
+                            icon,
+                            label,
+                            15.,
+                            26.,
+                            (extra.toolbar_icon, extra.toolbar_icon_hover),
                         )
-                    },
-                )
-            })
+                        .accessibility_label(label)
+                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                            window.prevent_default();
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_mode(window, cx))),
+                    )
+                    .when(
+                        self.active_doc().map(|doc| doc.is_dirty()).unwrap_or(false),
+                        |this| {
+                            this.child(
+                                Button::new("save")
+                                    .ghost()
+                                    .small()
+                                    .label("Save")
+                                    .text_size(px(12.))
+                                    .tooltip("Save (⌘S)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.action_save(&SaveFile, window, cx)
+                                    })),
+                            )
+                        },
+                    )
+                },
+            )
             .child(
                 icon_button(
                     cx,
