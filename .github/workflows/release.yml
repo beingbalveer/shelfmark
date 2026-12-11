@@ -97,7 +97,8 @@ jobs:
             target/aarch64-apple-darwin/release/shelfmark \
             target/x86_64-apple-darwin/release/shelfmark \
             -output target/universal/shelfmark
-          lipo -verify_arch arm64 x86_64 target/universal/shelfmark
+          lipo -verify_arch arm64 target/universal/shelfmark
+          lipo -verify_arch x86_64 target/universal/shelfmark
 
       - name: Import Developer ID certificate
         if: steps.signing.outputs.signed == 'true'
