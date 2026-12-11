@@ -103,16 +103,12 @@ impl Shelfmark {
                 .into_iter()
                 .filter_map(|item| {
                     let title_score = fuzzy::score(&query, &item.title).map(|score| score + 40);
-                    let path_score = fuzzy::score(&query, &item.detail);
-                    let badge_score = item
-                        .badges
-                        .iter()
-                        .filter_map(|badge| fuzzy::score(&query, badge))
-                        .max();
-                    let best = [title_score, path_score, badge_score]
-                        .into_iter()
-                        .flatten()
-                        .max()?;
+                    let detail_score = fuzzy::best_score(
+                        &query,
+                        std::iter::once(item.detail.as_ref())
+                            .chain(item.badges.iter().map(|badge| badge.as_ref())),
+                    );
+                    let best = title_score.into_iter().chain(detail_score).max()?;
                     Some((best, item))
                 })
                 .collect();

@@ -605,46 +605,21 @@ fn sidebar_folder_icon_color() -> Hsla {
     rgb(0x7c8fa3).into()
 }
 
-/// Per-file icon and color for the sidebar tree. Uses only the 106 bundled
-/// component icons; the requested Sparkles/Key/Lock/Braces/FileCode/FileImage
-/// glyphs are not in that set, so the closest available icons stand in.
+/// Per-file icon and color for the sidebar tree. Only Markdown files can enter
+/// the library, so every file row uses the Markdown glyph; a path that slipped
+/// past `is_markdown` falls back to the generic file icon.
 fn file_icon(name: &str) -> (IconName, Hsla) {
     const BLUE: u32 = 0x4b8bf5;
-    const AMBER: u32 = 0xd19a00;
-    const GREEN: u32 = 0x2f9e6b;
-    const ORANGE: u32 = 0xe0873d;
-    const PURPLE: u32 = 0xa074c4;
     const GRAY: u32 = 0x8a8f98;
 
-    let lower = name.to_ascii_lowercase();
-    let extension = Path::new(&lower)
+    let extension = Path::new(name)
         .extension()
         .and_then(|value| value.to_str())
-        .unwrap_or("");
-    let blue = rgb(BLUE).into();
-    let amber = rgb(AMBER).into();
-    let green = rgb(GREEN).into();
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
 
-    if lower == "gemini.md" {
-        return (IconName::Asterisk, blue);
-    }
-    if lower == ".env" || lower.starts_with(".env.") {
-        return (IconName::Settings2, amber);
-    }
-
-    match extension {
-        "md" | "markdown" | "mdown" | "mkd" => (IconName::FileText, blue),
-        "pem" => (IconName::File, green),
-        "lock" => (IconName::CircleCheck, green),
-        "json" => (IconName::FileText, amber),
-        "toml" | "yaml" | "yml" => (IconName::Settings2, green),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "tiff" | "tif" | "ico"
-        | "heic" | "avif" => (IconName::GalleryVerticalEnd, rgb(PURPLE).into()),
-        "rs" | "swift" | "py" | "js" | "jsx" | "ts" | "tsx" | "go" | "c" | "h" | "cc" | "cpp"
-        | "hpp" | "java" | "kt" | "kts" | "rb" | "php" | "sh" | "bash" | "zsh" | "fish" | "lua"
-        | "sql" | "html" | "css" | "scss" | "sass" | "vue" | "svelte" | "dart" | "ex" | "exs"
-        | "erl" | "hs" | "ml" | "scala" | "clj" | "cs" | "fs" | "vb" | "pl" | "r" | "jl"
-        | "zig" | "nim" | "v" | "asm" | "s" => (IconName::SquareTerminal, rgb(ORANGE).into()),
+    match extension.as_str() {
+        "md" | "markdown" | "mdown" | "mkd" => (IconName::FileText, rgb(BLUE).into()),
         _ => (IconName::File, rgb(GRAY).into()),
     }
 }
