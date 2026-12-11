@@ -95,7 +95,7 @@ pub struct Library {
     pub files: Vec<LibraryFile>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowRect {
     pub x: f32,
     pub y: f32,

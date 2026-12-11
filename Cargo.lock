@@ -5754,6 +5754,7 @@ version = "0.2.0"
 dependencies = [
  "cocoa",
  "gpui-kit",
+ "libc",
  "objc",
  "rfd",
  "serde",

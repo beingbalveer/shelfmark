@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Launching a second copy of Shelfmark no longer opens a second writer for the library: it shows a short message and exits, so folder assignments made in one window cannot be overwritten by another.
+- A window restored from a display that has since been unplugged is moved back onto the primary screen instead of opening off-screen.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
