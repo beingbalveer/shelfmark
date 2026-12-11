@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - A persistent recovery banner when `library.json` cannot be read, with **Restore Backup**, **Start Fresh…** (confirmed), and **Open Data Folder**. The unreadable file is never overwritten until the user chooses.
 - `library.json.bak` keeps the previous good library before every save; **Restore Backup** loads it.
+- `docs/PROCESS.md` documenting the development pipeline, definitions of ready and done, label taxonomy, and merge rules.
+- `scripts/setup-github.sh` to apply squash-only merges, automatic head-branch deletion, labels, and `main` branch protection idempotently.
 
 ### Fixed
 

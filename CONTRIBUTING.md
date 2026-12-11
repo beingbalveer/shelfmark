@@ -44,6 +44,18 @@ Do not hand-edit the generated PNGs or `AppIcon.icns`.
 - Update `README.md` or `CHANGELOG.md` when the change affects users.
 - Make sure the working tree is clean apart from your intended changes and that no generated build output is committed.
 
+## Process
+
+Shelfmark is issue-driven. An issue moves `backlog` → `todo` → plan → `building` → `reviewing` → `ready_to_merge` → `done`; the full flow, label taxonomy, and branch-protection rules are in [docs/PROCESS.md](docs/PROCESS.md).
+
+Definition of Ready — before work starts, the issue has a problem statement with evidence, verifiable acceptance criteria, explicit non-goals, screenshots for UI changes, and a linked issue or milestone.
+
+Definition of Done — before merge, the PR verifies every acceptance criterion, adds tests for new behavior, has a `CHANGELOG.md` entry for user-visible changes, updates docs, passes the required CI checks, has one approval, and resolves every conversation. Merge with squash so `main` keeps a linear history.
+
+`main` is protected: a pull request, one approval, the `check`, `msrv`, and `licenses` checks, conversation resolution, and linear history are required. Force pushes and deletion of `main` are blocked.
+
+Maintainers apply that configuration with `./scripts/setup-github.sh` (or the manual steps in [docs/PROCESS.md](docs/PROCESS.md)).
+
 ## Commit messages
 
 Use the imperative mood in the subject line, for example:

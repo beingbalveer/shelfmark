@@ -164,13 +164,14 @@ src/
 ├── store.rs          library/session/settings JSON model
 └── theme.rs          warm-neutral Stitch palette, light and dark
 resources/            canonical AppIcon vector + rendered app icon PNGs (logo: src/logo.rs)
-scripts/              release packaging and debug bundle runner
+scripts/              release packaging, GitHub setup, and debug bundle runner
 tools/                vector icon renderer
 ```
 
 ## Documentation and community
 
 - [Contributing](CONTRIBUTING.md) — setup, checks, and pull request expectations
+- [Process](docs/PROCESS.md) — issue flow, definitions of ready/done, labels, and merge rules
 - [Code of Conduct](CODE_OF_CONDUCT.md)
 - [Security policy](SECURITY.md) — how to report a vulnerability privately
 - [Changelog](CHANGELOG.md)
