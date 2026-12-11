@@ -260,7 +260,7 @@ impl Shelfmark {
         };
         let is_active = self
             .active_doc()
-            .map(|doc| doc.path == path)
+            .map(|doc| !doc.untitled && doc.path == path)
             .unwrap_or(false);
         let (file_icon_name, icon_color) = file_icon(file_name);
         let label_color = sidebar_label_color(self.dark_mode);

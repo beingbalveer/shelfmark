@@ -113,6 +113,9 @@ actions!(
 );
 
 struct Document {
+    /// Stable for the lifetime of the tab. Paths are not an identity: untitled
+    /// drafts have never had one, and Save As re-points a tab in place.
+    id: u64,
     path: PathBuf,
     title: SharedString,
     /// A draft that has never been written to disk. Its path is a synthetic
@@ -155,10 +158,22 @@ struct InlineFolderEdit {
     parent_was_expanded: bool,
 }
 
+/// What to do after a Save As sheet resolves. The result arrives after the
+/// action that opened the panel has returned, so the intent travels with it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveIntent {
+    SaveOnly,
+    CloseTab,
+    Quit,
+}
+
 pub struct Shelfmark {
     store: Store,
     docs: Vec<Document>,
     active: usize,
+    /// Next document id; ids are never reused so a stale prompt can tell a
+    /// closed tab from a new one.
+    next_document_id: u64,
     focus_handle: FocusHandle,
     dark_mode: bool,
     font_size: f32,
@@ -188,7 +203,8 @@ pub struct Shelfmark {
     status: Option<SharedString>,
     status_since: Option<Instant>,
     status_is_error: bool,
-    pending_close: Option<PathBuf>,
+    /// Document id whose unsaved-changes prompt is showing.
+    pending_close: Option<u64>,
     pending_quit: bool,
     show_about: bool,
 
@@ -273,6 +289,7 @@ impl Shelfmark {
             store,
             docs: Vec::new(),
             active: 0,
+            next_document_id: 1,
             focus_handle,
             dark_mode,
             font_size,
@@ -386,6 +403,7 @@ impl Shelfmark {
             let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
             let preview = content::preview_markdown_with_citations(&content);
             restored.push(Document {
+                id: index as u64 + 1,
                 path: path.clone(),
                 title: title.into(),
                 untitled: false,
@@ -406,6 +424,7 @@ impl Shelfmark {
         }
 
         self.docs = restored;
+        self.next_document_id = self.docs.len() as u64 + 1;
         self.active = self
             .store
             .session
@@ -570,10 +589,12 @@ impl Shelfmark {
 
     fn open_path(&mut self, path: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
         let path = canonical_path(&path);
-        if let Some(index) = self.docs.iter().position(|doc| doc.path == path) {
-            if !self.docs[index].untitled {
-                note_recent(&mut self.store.session.recent, &path);
-            }
+        if let Some(index) = self
+            .docs
+            .iter()
+            .position(|doc| !doc.untitled && doc.path == path)
+        {
+            note_recent(&mut self.store.session.recent, &path);
             self.active = index;
             self.persist_session(cx);
             cx.notify();
@@ -600,7 +621,9 @@ impl Shelfmark {
         self.store.save_library();
         note_recent(&mut self.store.session.recent, &path);
 
+        let id = self.alloc_document_id();
         self.docs.push(Document {
+            id,
             path,
             title: title.into(),
             untitled: false,
@@ -642,21 +665,22 @@ impl Shelfmark {
             return;
         };
         if doc.is_dirty() {
-            self.pending_close = Some(doc.path.clone());
+            self.pending_close = Some(doc.id);
             cx.notify();
         } else {
             self.close_tab_at(index, cx);
         }
     }
 
-    fn close_pending(&mut self, save: bool, cx: &mut Context<Self>) {
-        let Some(path) = self.pending_close.take() else {
+    fn close_pending(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.pending_close.take() else {
             return;
         };
-        let Some(index) = self.docs.iter().position(|doc| doc.path == path) else {
+        let Some(index) = self.index_of(id) else {
             return;
         };
-        if save && !self.save_at(index, cx) {
+        if save {
+            self.save_with_intent(id, SaveIntent::CloseTab, window, cx);
             return;
         }
         self.close_tab_at(index, cx);
@@ -752,8 +776,20 @@ impl Shelfmark {
         cx.notify();
     }
 
-    fn save_active(&mut self, cx: &mut Context<Self>) {
-        self.save_at(self.active, cx);
+    fn alloc_document_id(&mut self) -> u64 {
+        let id = self.next_document_id;
+        self.next_document_id += 1;
+        id
+    }
+
+    fn index_of(&self, id: u64) -> Option<usize> {
+        self.docs.iter().position(|doc| doc.id == id)
+    }
+
+    fn close_tab_by_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(index) = self.index_of(id) {
+            self.close_tab_at(index, cx);
+        }
     }
 
     /// Creates an empty draft tab in Edit mode. The draft lives only in memory
@@ -761,9 +797,13 @@ impl Shelfmark {
     fn new_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let number = next_untitled_number(&self.docs);
         let title = format!("Untitled {number}");
-        let path = std::env::temp_dir().join(format!("{title}.md"));
+        let id = self.alloc_document_id();
+        // Synthetic identity only: the draft is never read or written. The id
+        // keeps it distinct from a real file the user may save to a temp path.
+        let path = std::env::temp_dir().join(format!("shelfmark-untitled-{id}.md"));
         let preview = content::preview_markdown_with_citations("");
         self.docs.push(Document {
+            id,
             path,
             title: title.clone().into(),
             untitled: true,
@@ -792,13 +832,15 @@ impl Shelfmark {
         cx.notify();
     }
 
+    /// Writes a tab's buffer back to the path it already has. Untitled drafts
+    /// and Save As are handled by `save_with_intent`, which opens a panel.
     fn save_at(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
-        if self.docs.get(index).is_some_and(|doc| doc.untitled) {
-            return self.save_as_at(index, cx);
-        }
         let Some(doc) = self.docs.get_mut(index) else {
             return false;
         };
+        if doc.untitled {
+            return false;
+        }
         let title = doc.title.clone();
         if let Some(editor) = &doc.editor {
             doc.content = editor.read(cx).value().to_string();
@@ -827,41 +869,129 @@ impl Shelfmark {
         saved
     }
 
-    /// Writes the active buffer to a user-chosen path and re-points the tab.
+    /// Opens the Save As sheet for a tab. The panel is asynchronous on purpose:
+    /// a blocking panel opened from a menu action runs a nested event loop while
+    /// GPUI holds a mutable `App` borrow, and the editor's blink task then
+    /// re-borrows `App` and aborts the process. A sheet resolves after the
+    /// action returns, so the app borrow is free while it is up.
+    fn spawn_save_panel(
+        &mut self,
+        index: usize,
+        intent: SaveIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.docs.get(index) else {
+            return;
+        };
+        let id = doc.id;
+        let suggested = if doc.untitled {
+            format!("{}.md", doc.title)
+        } else {
+            doc.path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| format!("{}.md", doc.title))
+        };
+        let title = doc.title.to_string();
+        let dialog = rfd::AsyncFileDialog::new()
+            .add_filter("Markdown", &["md", "markdown", "mdown", "mkd"])
+            .set_file_name(suggested)
+            .set_title(format!("Save {title} As"))
+            .set_parent(window);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(chosen) = dialog.save_file().await else {
+                // Cancelling a quit prompt leaves the prompt and unsaved work up.
+                if intent == SaveIntent::Quit {
+                    this.update_in(cx, |this, _, cx| {
+                        this.pending_quit = true;
+                        cx.notify();
+                    })
+                    .ok();
+                }
+                return;
+            };
+            let path = chosen.path().to_path_buf();
+            this.update_in(cx, |this, window, cx| {
+                this.finish_save_as(id, path, intent, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_save_as(
+        &mut self,
+        id: u64,
+        chosen: PathBuf,
+        intent: SaveIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.index_of(id) else {
+            return;
+        };
+        if !self.save_as_to(index, chosen, cx) {
+            if intent == SaveIntent::Quit {
+                self.pending_quit = true;
+                cx.notify();
+            }
+            return;
+        }
+        match intent {
+            SaveIntent::SaveOnly => {}
+            SaveIntent::CloseTab => self.close_tab_by_id(id, cx),
+            SaveIntent::Quit => self.resume_quit(window, cx),
+        }
+    }
+
+    /// Saves a tab, asking for a destination when it is an untitled draft, and
+    /// then carries out the pending close or quit.
+    fn save_with_intent(
+        &mut self,
+        id: u64,
+        intent: SaveIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.index_of(id) else {
+            return;
+        };
+        if self.docs[index].untitled {
+            self.spawn_save_panel(index, intent, window, cx);
+            return;
+        }
+        let saved = self.save_at(index, cx);
+        match intent {
+            SaveIntent::SaveOnly => {}
+            SaveIntent::CloseTab => {
+                if saved {
+                    self.close_tab_by_id(id, cx);
+                }
+            }
+            SaveIntent::Quit => self.resume_quit(window, cx),
+        }
+    }
+
+    /// Writes a tab's buffer to a user-chosen path and re-points the tab.
     /// Used for both Save As and the first Save of an untitled draft.
-    fn save_as_at(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
-        let (content, title, suggested) = {
+    fn save_as_to(&mut self, index: usize, chosen: PathBuf, cx: &mut Context<Self>) -> bool {
+        let content = {
             let Some(doc) = self.docs.get_mut(index) else {
                 return false;
             };
             if let Some(editor) = &doc.editor {
                 doc.content = editor.read(cx).value().to_string();
             }
-            let suggested = if doc.untitled {
-                format!("{}.md", doc.title)
-            } else {
-                doc.path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().to_string())
-                    .unwrap_or_else(|| format!("{}.md", doc.title))
-            };
-            (doc.content.clone(), doc.title.to_string(), suggested)
-        };
-        let Some(chosen) = rfd::FileDialog::new()
-            .add_filter("Markdown", &["md", "markdown", "mdown", "mkd"])
-            .set_file_name(suggested)
-            .set_title(format!("Save {title} As"))
-            .save_file()
-        else {
-            return false;
+            doc.content.clone()
         };
 
         let target = save_target(&chosen);
-        if let Some(other) = self
-            .docs
-            .iter()
-            .enumerate()
-            .find(|(other_index, doc)| *other_index != index && doc.path == target)
+        if let Some(other) =
+            self.docs.iter().enumerate().find(|(other_index, doc)| {
+                *other_index != index && !doc.untitled && doc.path == target
+            })
         {
             self.set_status_error(format!("{} is already open in another tab", other.1.title));
             cx.notify();
@@ -921,7 +1051,11 @@ impl Shelfmark {
     }
 
     fn reload_external(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.docs.iter().position(|doc| doc.path == path) else {
+        let Some(index) = self
+            .docs
+            .iter()
+            .position(|doc| !doc.untitled && doc.path == path)
+        else {
             return;
         };
         let Ok(content) = fs::read_to_string(path) else {
@@ -1266,15 +1400,39 @@ impl Shelfmark {
         let Some(doc) = self.docs.get(self.active) else {
             return;
         };
+        let id = doc.id;
         let title = doc.title.clone();
-        let old_path = doc.path.clone();
-        let Some(path) = rfd::FileDialog::new()
+        let dialog = rfd::AsyncFileDialog::new()
             .add_filter("Markdown", &["md", "markdown", "mdown", "mkd"])
             .set_title(format!("Locate {title}"))
-            .pick_file()
-        else {
+            .set_parent(window);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(chosen) = dialog.pick_file().await else {
+                return;
+            };
+            let path = chosen.path().to_path_buf();
+            this.update_in(cx, |this, window, cx| {
+                this.relocate_missing(id, path, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Re-points a missing tab at the file the user located. Split from the
+    /// panel so the panel can run as an asynchronous sheet.
+    fn relocate_missing(
+        &mut self,
+        id: u64,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.index_of(id) else {
             return;
         };
+        let old_path = self.docs[index].path.clone();
+        let title = self.docs[index].title.to_string();
         let path = canonical_path(&path);
         let Ok(content) = fs::read_to_string(&path) else {
             self.set_status_error(format!("Could not read {}", path.display()));
@@ -1283,7 +1441,6 @@ impl Shelfmark {
         };
         self.store.library.relocate_file(&old_path, &path);
         self.store.save_library();
-        let index = self.active;
         if let Some(doc) = self.docs.get_mut(index) {
             doc.path = path;
             doc.title = doc
@@ -1312,23 +1469,48 @@ impl Shelfmark {
             self.pending_quit = true;
             cx.notify();
         } else {
-            self.flush_session();
-            platform::set_unsaved(false);
-            window.remove_window();
+            self.finish_quit(window);
         }
     }
 
     fn confirm_quit(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
         if save {
-            for index in 0..self.docs.len() {
+            self.resume_quit(window, cx);
+        } else {
+            self.finish_quit(window);
+        }
+    }
+
+    /// Saves everything that needs no dialog, then asks for a destination for
+    /// each remaining untitled draft, one sheet at a time. Quits when clean.
+    fn resume_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for index in 0..self.docs.len() {
+            if !self.docs[index].untitled && self.docs[index].is_dirty() {
                 self.save_at(index, cx);
             }
-            if self.docs.iter().any(|doc| doc.is_dirty()) {
-                cx.notify();
-                return;
-            }
         }
+        if let Some(index) = self
+            .docs
+            .iter()
+            .position(|doc| doc.untitled && doc.is_dirty())
+        {
+            self.pending_quit = true;
+            self.spawn_save_panel(index, SaveIntent::Quit, window, cx);
+            cx.notify();
+            return;
+        }
+        if self.docs.iter().any(|doc| doc.is_dirty()) {
+            // A write failed or a Save As was cancelled: keep the prompt up.
+            self.pending_quit = true;
+            cx.notify();
+            return;
+        }
+        self.finish_quit(window);
+    }
+
+    fn finish_quit(&mut self, window: &mut Window) {
         self.pending_quit = false;
+        self.pending_close = None;
         self.flush_session();
         platform::set_unsaved(false);
         window.remove_window();
@@ -1337,13 +1519,21 @@ impl Shelfmark {
     // MARK: - Actions
 
     fn action_open(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(paths) = rfd::FileDialog::new()
+        let dialog = rfd::AsyncFileDialog::new()
             .add_filter("Markdown", &["md", "markdown", "mdown", "mkd"])
-            .pick_files()
-        else {
-            return;
-        };
-        self.open_paths(paths, window, cx);
+            .set_parent(window);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(files) = dialog.pick_files().await else {
+                return;
+            };
+            let paths = files
+                .into_iter()
+                .map(|file| file.path().to_path_buf())
+                .collect::<Vec<_>>();
+            this.update_in(cx, |this, window, cx| this.open_paths(paths, window, cx))
+                .ok();
+        })
+        .detach();
     }
 
     fn action_new(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -1446,14 +1636,19 @@ impl Shelfmark {
         state.update(cx, |state, cx| state.select_all(cx));
     }
 
-    fn action_save(&mut self, _: &SaveFile, _: &mut Window, cx: &mut Context<Self>) {
-        self.save_active(cx);
+    fn action_save(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active_doc().map(|doc| doc.id) else {
+            return;
+        };
+        self.save_with_intent(id, SaveIntent::SaveOnly, window, cx);
     }
 
-    fn action_save_as(&mut self, _: &SaveAs, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.docs.is_empty() {
-            self.save_as_at(self.active, cx);
+    fn action_save_as(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
+        if self.docs.is_empty() {
+            return;
         }
+        let index = self.active;
+        self.spawn_save_panel(index, SaveIntent::SaveOnly, window, cx);
     }
 
     fn action_close(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
@@ -1555,17 +1750,13 @@ impl Shelfmark {
         if action.index >= self.docs.len() {
             return;
         }
-        let keep = self.docs[action.index].path.clone();
+        let keep_id = self.docs[action.index].id;
         for index in (0..self.docs.len()).rev() {
             if index != action.index && !self.docs[index].is_dirty() {
                 self.docs.remove(index);
             }
         }
-        self.active = self
-            .docs
-            .iter()
-            .position(|doc| doc.path == keep)
-            .unwrap_or(0);
+        self.active = self.index_of(keep_id).unwrap_or(0);
         self.persist_session(cx);
         cx.notify();
     }
@@ -1600,7 +1791,10 @@ impl Shelfmark {
             .retain(|file| file.path != action.path);
         self.store.save_library();
         for index in (0..self.docs.len()).rev() {
-            if self.docs[index].path == action.path && !self.docs[index].is_dirty() {
+            if !self.docs[index].untitled
+                && self.docs[index].path == action.path
+                && !self.docs[index].is_dirty()
+            {
                 self.docs.remove(index);
             }
         }
@@ -1812,15 +2006,21 @@ fn active_after_removal(active: usize, removed: usize, remaining: usize) -> usiz
     }
 }
 
-/// Picks the next free `Untitled N` name among open draft tabs.
+/// Picks the smallest free `Untitled N` name among open draft tabs.
 fn next_untitled_number(docs: &[Document]) -> usize {
-    let mut number = docs.len() + 1;
+    free_untitled_number(
+        docs.iter()
+            .filter(|doc| doc.untitled)
+            .map(|doc| doc.title.as_ref()),
+    )
+}
+
+fn free_untitled_number<'a>(titles: impl Iterator<Item = &'a str>) -> usize {
+    let used: HashSet<&str> = titles.collect();
+    let mut number = 1;
     loop {
         let title = format!("Untitled {number}");
-        if !docs
-            .iter()
-            .any(|doc| doc.untitled && doc.title.as_ref() == title.as_str())
-        {
+        if !used.contains(title.as_str()) {
             return number;
         }
         number += 1;
@@ -2032,7 +2232,8 @@ impl Render for Shelfmark {
 mod tests {
     use super::{
         InlineFolderEdit, active_after_removal, cancel_folder_draft, commit_folder_draft,
-        content::preview_markdown_with_citations, disambiguated_name, is_markdown, write_atomic,
+        content::preview_markdown_with_citations, disambiguated_name, free_untitled_number,
+        is_markdown, write_atomic,
     };
     use crate::store::Library;
     use std::collections::HashSet;
@@ -2054,6 +2255,19 @@ mod tests {
             parent,
             parent_was_expanded: false,
         }
+    }
+
+    #[test]
+    fn untitled_numbers_reuse_the_smallest_free_slot() {
+        assert_eq!(free_untitled_number(std::iter::empty()), 1);
+        assert_eq!(
+            free_untitled_number(["Untitled 1", "Untitled 3"].into_iter()),
+            2
+        );
+        assert_eq!(
+            free_untitled_number(["Untitled 2", "Untitled 1"].into_iter()),
+            3
+        );
     }
 
     #[test]

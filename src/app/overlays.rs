@@ -85,6 +85,9 @@ impl Shelfmark {
         };
 
         for doc in &self.docs {
+            if doc.untitled {
+                continue;
+            }
             seen.insert(doc.path.clone());
             items.push(make_item(&doc.path, &doc.title, true));
         }
@@ -664,16 +667,16 @@ impl Shelfmark {
                                 Button::new("discard-close")
                                     .danger()
                                     .label("Discard")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_pending(false, cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_pending(false, window, cx);
                                     })),
                             )
                             .child(
                                 Button::new("save-close")
                                     .primary()
                                     .label("Save & Close")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_pending(true, cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_pending(true, window, cx);
                                     })),
                             ),
                     ),
