@@ -15,6 +15,14 @@ const ARTICLE_MAX_WIDTH: f32 = 900.0;
 const ARTICLE_PADDING: f32 = 80.0;
 
 impl Shelfmark {
+    fn empty_state_focus_handle(&self, key: String, cx: &Context<Self>) -> FocusHandle {
+        self.empty_state_focus
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
     pub(super) fn render_external_banner(&self, cx: &mut Context<Self>) -> AnyElement {
         let extra = crate::theme::extra(self.dark_mode);
         let Some(doc) = self.active_doc() else {
@@ -78,6 +86,20 @@ impl Shelfmark {
                 .take(5)
                 .map(|file| file.path.clone())
                 .collect();
+            {
+                let recent_keys: std::collections::HashSet<String> = recent
+                    .iter()
+                    .map(|path| format!("recent-{}", path.display()))
+                    .collect();
+                self.empty_state_focus.borrow_mut().retain(|key, _| {
+                    matches!(key.as_str(), "empty-open" | "empty-switcher")
+                        || recent_keys.contains(key)
+                });
+            }
+            let open_focus = self.empty_state_focus_handle("empty-open".to_string(), cx);
+            let switcher_focus = self.empty_state_focus_handle("empty-switcher".to_string(), cx);
+            let open_ring = theme.ring;
+            let switcher_ring = theme.ring;
             return div()
                 .size_full()
                 .flex()
@@ -110,10 +132,25 @@ impl Shelfmark {
                                 .mt(px(12.))
                                 .rounded(px(4.))
                                 .cursor_pointer()
+                                .track_focus(&open_focus)
+                                .tab_index(0)
+                                .role(Role::Button)
+                                .aria_label("Open Markdown…")
+                                .border_1()
+                                .border_color(hsla(0., 0., 0., 0.))
+                                .focus_visible(move |style| style.border_color(open_ring))
                                 .hover(|style| style.bg(extra.surface_container))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.action_open(&OpenFile, window, cx)
                                 }))
+                                .on_key_down(cx.listener(
+                                    |this, event: &KeyDownEvent, window, cx| {
+                                        if is_activation_key(event) {
+                                            this.action_open(&OpenFile, window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
                                 .child(
                                     Icon::new(IconName::FolderOpen)
                                         .with_size(px(16.))
@@ -143,10 +180,25 @@ impl Shelfmark {
                                 .px(px(8.))
                                 .rounded(px(4.))
                                 .cursor_pointer()
+                                .track_focus(&switcher_focus)
+                                .tab_index(0)
+                                .role(Role::Button)
+                                .aria_label("Quick Switcher")
+                                .border_1()
+                                .border_color(hsla(0., 0., 0., 0.))
+                                .focus_visible(move |style| style.border_color(switcher_ring))
                                 .hover(|style| style.bg(extra.surface_container))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.action_switcher(&ShowSwitcher, window, cx)
                                 }))
+                                .on_key_down(cx.listener(
+                                    |this, event: &KeyDownEvent, window, cx| {
+                                        if is_activation_key(event) {
+                                            this.action_switcher(&ShowSwitcher, window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
                                 .child(
                                     Icon::new(IconName::Search)
                                         .with_size(px(16.))
@@ -177,7 +229,7 @@ impl Shelfmark {
                                         div()
                                             .px(px(8.))
                                             .pb(px(4.))
-                                            .text_size(px(10.5))
+                                            .text_size(px(12.))
                                             .font_semibold()
                                             .text_color(extra.on_surface_variant)
                                             .child("RECENT"),
@@ -195,7 +247,14 @@ impl Shelfmark {
                                             .unwrap_or("")
                                             .to_string();
                                         let tint = file_tint(&path, &extra);
-                                        let open_path = path.clone();
+                                        let click_path = path.clone();
+                                        let key_path = path.clone();
+                                        let focus = self.empty_state_focus_handle(
+                                            format!("recent-{}", path.display()),
+                                            cx,
+                                        );
+                                        let ring = theme.ring;
+                                        let aria_label = format!("Open {name}");
                                         div()
                                             .id(format!("recent-{}", path.display()))
                                             .flex()
@@ -207,10 +266,29 @@ impl Shelfmark {
                                             .cursor_pointer()
                                             .text_size(px(12.5))
                                             .text_color(theme.foreground)
+                                            .track_focus(&focus)
+                                            .tab_index(0)
+                                            .role(Role::Button)
+                                            .aria_label(aria_label)
+                                            .border_1()
+                                            .border_color(hsla(0., 0., 0., 0.))
+                                            .focus_visible(move |style| style.border_color(ring))
                                             .hover(|style| style.bg(extra.surface_container))
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_path(open_path.clone(), window, cx)
+                                                this.open_path(click_path.clone(), window, cx)
                                             }))
+                                            .on_key_down(cx.listener(
+                                                move |this, event: &KeyDownEvent, window, cx| {
+                                                    if is_activation_key(event) {
+                                                        this.open_path(
+                                                            key_path.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }
+                                                },
+                                            ))
                                             .child(
                                                 Icon::new(IconName::FileText)
                                                     .with_size(px(15.))
@@ -220,7 +298,7 @@ impl Shelfmark {
                                             .child(div().flex_1())
                                             .child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .text_size(px(12.))
                                                     .text_color(extra.on_surface_variant)
                                                     .truncate()
                                                     .child(parent),
@@ -232,7 +310,7 @@ impl Shelfmark {
                             div()
                                 .mt(px(10.))
                                 .px(px(8.))
-                                .text_size(px(11.5))
+                                .text_size(px(12.))
                                 .text_color(extra.on_surface_variant)
                                 .child("Or drop a .md file anywhere in this window."),
                         ),
@@ -266,7 +344,7 @@ impl Shelfmark {
                 .child(
                     div()
                         .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(px(11.5))
+                        .text_size(px(12.))
                         .text_color(extra.on_surface_variant)
                         .child(path),
                 )
@@ -424,7 +502,7 @@ impl Shelfmark {
                                             .bg(action_bg)
                                             .border_1()
                                             .border_color(action_border)
-                                            .text_size(px(11.))
+                                            .text_size(px(12.))
                                             .child(
                                                 div()
                                                     .font_family(action_mono.clone())

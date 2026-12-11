@@ -13,6 +13,13 @@ impl Shelfmark {
             .map(|doc| display_path(&doc.path))
             .unwrap_or_else(|| "No file open".to_string());
         let active_path = doc.map(|doc| doc.path.clone());
+        let click_path = active_path.clone();
+        let key_path = active_path.clone();
+        let reveal_label = active_path
+            .as_ref()
+            .map(|path| format!("Reveal {} in Finder", path.display()))
+            .unwrap_or_else(|| "No file open".to_string());
+        let ring = theme.ring;
         let words = doc
             .map(|doc| doc.content.split_whitespace().count())
             .unwrap_or(0);
@@ -35,7 +42,7 @@ impl Shelfmark {
             .bg(theme.status_bar)
             .border_t_1()
             .border_color(theme.status_bar_border)
-            .text_size(px(11.5))
+            .text_size(px(12.))
             .text_color(extra.on_surface_variant)
             .child(
                 div()
@@ -44,25 +51,50 @@ impl Shelfmark {
                     .gap(px(8.))
                     .flex_1()
                     .min_w_0()
-                    .child(
-                        div()
+                    .child({
+                        let mut control = div()
                             .id("status-path")
+                            .relative()
                             .min_w_0()
                             .overflow_hidden()
                             .truncate()
                             .cursor_pointer()
                             .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(11.5))
+                            .text_size(px(12.))
+                            .role(Role::Button)
+                            .aria_label(reveal_label)
+                            .border_1()
+                            .border_color(hsla(0., 0., 0., 0.))
+                            .rounded(px(3.))
+                            .px(px(3.))
+                            .focus_visible(move |style| style.border_color(ring))
                             .on_click(cx.listener(move |_, _, _, _| {
-                                if let Some(path) = &active_path {
+                                if let Some(path) = &click_path {
                                     let _ = std::process::Command::new("open")
                                         .arg("-R")
                                         .arg(path)
                                         .spawn();
                                 }
-                            }))
-                            .child(path),
-                    )
+                            }));
+                        if active_path.is_some() {
+                            control = control
+                                .track_focus(&self.status_focus)
+                                .tab_index(0)
+                                .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _, cx| {
+                                    if !is_activation_key(event) {
+                                        return;
+                                    }
+                                    if let Some(path) = &key_path {
+                                        let _ = std::process::Command::new("open")
+                                            .arg("-R")
+                                            .arg(path)
+                                            .spawn();
+                                    }
+                                    cx.stop_propagation();
+                                }));
+                        }
+                        control.child(path)
+                    })
                     .when_some(warning, |this, (label, icon)| {
                         this.child(
                             div()
@@ -83,17 +115,17 @@ impl Shelfmark {
                     .gap(px(12.))
                     .flex_shrink_0()
                     .when(doc.is_some_and(|doc| !doc.missing), |this| {
-                        this.child(div().text_size(px(11.5)).child(format!(
+                        this.child(div().text_size(px(12.)).child(format!(
                             "{} words · {minutes} min read",
                             format_count(words)
                         )))
                         .child(
                             div()
                                 .font_family(cx.theme().mono_font_family.clone())
-                                .text_size(px(11.5))
+                                .text_size(px(12.))
                                 .child("UTF-8"),
                         )
-                        .child(div().text_size(px(11.5)).child("GFM"))
+                        .child(div().text_size(px(12.)).child("GFM"))
                     })
                     .when_some(self.status.clone(), |this, status| {
                         this.child(

@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -93,6 +94,7 @@ actions!(
 struct Document {
     path: PathBuf,
     title: SharedString,
+    focus_handle: FocusHandle,
     content: String,
     /// Citation-transformed Markdown handed to the preview text view.
     preview: SharedString,
@@ -135,6 +137,15 @@ pub struct Shelfmark {
     docs: Vec<Document>,
     active: usize,
     focus_handle: FocusHandle,
+    /// Stable focus handles for the status-bar path control.
+    status_focus: FocusHandle,
+    /// Focus handles for sidebar rows, keyed by the visible-row model. Pruned
+    /// to the rows rendered in the current frame.
+    sidebar_row_focus: RefCell<HashMap<sidebar::SidebarRowId, FocusHandle>>,
+    /// Focus handles for the settings dialog's radio-style choices.
+    settings_choice_focus: RefCell<HashMap<&'static str, FocusHandle>>,
+    /// Focus handles for the empty-state and recent-file rows.
+    empty_state_focus: RefCell<HashMap<String, FocusHandle>>,
     dark_mode: bool,
     font_size: f32,
     sidebar_visible: bool,
@@ -228,6 +239,7 @@ impl Shelfmark {
             });
 
         let focus_handle = cx.focus_handle();
+        let status_focus = cx.focus_handle();
         let expanded_folders = store
             .library
             .folders
@@ -240,6 +252,10 @@ impl Shelfmark {
             docs: Vec::new(),
             active: 0,
             focus_handle,
+            status_focus,
+            sidebar_row_focus: RefCell::new(HashMap::new()),
+            settings_choice_focus: RefCell::new(HashMap::new()),
+            empty_state_focus: RefCell::new(HashMap::new()),
             dark_mode,
             font_size,
             sidebar_visible: true,
@@ -352,6 +368,7 @@ impl Shelfmark {
             restored.push(Document {
                 path: path.clone(),
                 title: title.into(),
+                focus_handle: cx.focus_handle(),
                 content: content.clone(),
                 preview,
                 preview_state: None,
@@ -513,6 +530,7 @@ impl Shelfmark {
         self.docs.push(Document {
             path,
             title: title.into(),
+            focus_handle: cx.focus_handle(),
             content: content.clone(),
             preview,
             preview_state: None,
@@ -1425,7 +1443,32 @@ fn icon_button(
         .size(px(box_size))
         .rounded(px(if box_size >= 26. { 6. } else { 4. }))
         .tooltip(tooltip)
+        .accessibility_label(tooltip)
         .icon(Icon::new(icon))
+}
+
+/// Enter and Space activate a focused custom control, matching a native button.
+fn is_activation_key(event: &KeyDownEvent) -> bool {
+    matches!(event.keystroke.key.as_str(), "enter" | "space")
+}
+
+/// Inset focus ring for elements whose border is already used by the design
+/// (tabs), so focus does not shift layout or repaint the right-hand divider.
+fn focus_ring_shadow(color: Hsla) -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(px(0.), px(0.), color)
+            .spread_radius(px(1.))
+            .inset(),
+    ]
+}
+
+/// Accessible tab name: the visible disambiguated title plus its dirty state.
+fn tab_accessibility_label(label: &str, dirty: bool) -> String {
+    if dirty {
+        format!("{label}, unsaved")
+    } else {
+        label.to_string()
+    }
 }
 
 fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
@@ -1568,7 +1611,7 @@ impl Render for Shelfmark {
 
         let mut workspace = div().flex().flex_1().min_h_0();
         if self.sidebar_visible {
-            workspace = workspace.child(self.render_sidebar(cx));
+            workspace = workspace.child(self.render_sidebar(window, cx));
         }
         let workspace = workspace.child(
             div()
@@ -1648,7 +1691,8 @@ impl Render for Shelfmark {
 mod tests {
     use super::{
         InlineFolderEdit, active_after_removal, cancel_folder_draft, commit_folder_draft,
-        content::preview_markdown_with_citations, disambiguated_name, is_markdown, write_atomic,
+        content::preview_markdown_with_citations, disambiguated_name, is_markdown,
+        tab_accessibility_label, write_atomic,
     };
     use crate::store::Library;
     use std::collections::HashSet;
@@ -1785,6 +1829,19 @@ mod tests {
         assert_eq!(
             disambiguated_name(Path::new("/README.md"), "README", true),
             "README"
+        );
+    }
+
+    #[test]
+    fn tab_labels_report_dirty_state_and_duplicate_context() {
+        assert_eq!(tab_accessibility_label("Notes", false), "Notes");
+        assert_eq!(tab_accessibility_label("Notes", true), "Notes, unsaved");
+        assert_eq!(
+            tab_accessibility_label(
+                &disambiguated_name(Path::new("/repos/api/README.md"), "README", true),
+                false
+            ),
+            "api/README"
         );
     }
 
