@@ -21,6 +21,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Durable log at `~/Library/Logs/Shelfmark/shelfmark.log` with size-based rotation, a panic hook, and **Help > Open Logs**.
 - Unit tests for the content hash, dirty marker, oversized-file threshold, and off-thread loader.
 - **File > Add Folder…** and folder drops now import nested Markdown trees into the library in one background, cancellable scan, with added/skipped/failed counts and a visible message for unsupported drops.
+- **About Shelfmark** in the app menu: app version, copyright, MIT license, and links to the repository and issue tracker.
+- **File > New** (`⌘N`) creates an untitled draft in Edit mode; the first save asks for a destination.
+- **File > Save As…** (`⇧⌘S`) writes the buffer to a chosen path and re-points the tab and library entry.
+- **File > Open Recent** lists the last ten documents, persists across launches, prunes deleted paths, and has **Clear Menu**.
+- **Help** menu with **Shelfmark Documentation**, **Keyboard Shortcuts**, and **Report an Issue**, opened in the default browser.
 
 ### Fixed
 
@@ -30,6 +35,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Launching a second copy of Shelfmark no longer opens a second writer for the library: it shows a short message and exits, so folder assignments made in one window cannot be overwritten by another.
 - A window restored from a display that has since been unplugged is moved back onto the primary screen instead of opening off-screen.
 - A folder parent cycle or an over-deep folder chain in `library.json` is repaired on load instead of hanging the sidebar; recursive folder rendering and deletion are guarded too.
+- The Edit menu now works: Undo, Redo, Cut, Copy, Paste, and Select All route to the focused editor instead of the empty `MenuEdit` handler.
+- Menu items that cannot act (Save, Save As, Close Tab, Toggle Mode, Edit actions, tab navigation) are disabled instead of silently doing nothing.
 
 ## [0.2.0] - 2026-12-09
 

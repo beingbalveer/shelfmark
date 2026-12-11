@@ -4,7 +4,6 @@ use gpui_kit::component::{
     ActiveTheme, Icon, IconName, InteractiveElementExt, Selectable, Sizable, StyledExt,
 };
 use gpui_kit::prelude::FluentBuilder;
-use std::path::Path;
 
 use super::*;
 use crate::store::ViewMode;
@@ -37,6 +36,7 @@ impl Shelfmark {
             let active = index == self.active;
             let dirty = doc.is_dirty();
             let loading = doc.loading;
+            let untitled = doc.untitled;
             let tab_theme = theme;
             let tab_group = format!("doc-tab-{index}");
 
@@ -84,7 +84,11 @@ impl Shelfmark {
                     .context_menu(move |menu, _, _| {
                         menu.menu("Close Other Tabs", Box::new(CloseOtherTabs { index }))
                             .separator()
-                            .menu("Reveal in Finder", Box::new(RevealTab { index }))
+                            .menu_with_disabled(
+                                "Reveal in Finder",
+                                Box::new(RevealTab { index }),
+                                untitled,
+                            )
                     })
                     .child(
                         Icon::new(IconName::FileText)
@@ -100,7 +104,7 @@ impl Shelfmark {
                             .text_size(px(12.5))
                             .font_medium()
                             .truncate()
-                            .child(self.tab_label(&doc.path)),
+                            .child(self.tab_label(doc)),
                     )
                     .when(loading, |this| {
                         this.child(
@@ -330,7 +334,11 @@ impl Shelfmark {
             .child(right_actions)
     }
 
-    fn tab_label(&self, path: &Path) -> String {
+    fn tab_label(&self, doc: &Document) -> String {
+        if doc.untitled {
+            return doc.title.to_string();
+        }
+        let path = &doc.path;
         let stem = path.file_stem().and_then(|value| value.to_str());
         let duplicates = stem
             .map(|stem| {

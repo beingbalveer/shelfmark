@@ -21,6 +21,9 @@ pub const SIDEBAR_MAX_WIDTH: f32 = 420.0;
 /// of nine folders (root plus eight children) is the limit.
 pub const MAX_FOLDER_DEPTH: usize = 8;
 
+/// How many recently opened documents the File menu remembers.
+pub const RECENT_LIMIT: usize = 10;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
     #[default]
@@ -179,6 +182,9 @@ pub struct Session {
     pub active: usize,
     pub modes: Vec<ViewMode>,
     pub window: Option<WindowRect>,
+    /// Most recently opened documents, newest first. Canonical paths only.
+    #[serde(default)]
+    pub recent: Vec<PathBuf>,
 }
 
 impl Default for Session {
@@ -189,6 +195,7 @@ impl Default for Session {
             active: 0,
             modes: Vec::new(),
             window: None,
+            recent: Vec::new(),
         }
     }
 }
@@ -342,7 +349,10 @@ impl Store {
         };
 
         let (session, session_error) = match load_versioned::<Session>(&dir.join("session.json")) {
-            FileLoad::Loaded(session) => (session, None),
+            FileLoad::Loaded(mut session) => {
+                normalize_recent(&mut session.recent);
+                (session, None)
+            }
             FileLoad::Missing => (Session::default(), None),
             FileLoad::Corrupt { path, error } => {
                 logging::error(format!(
@@ -620,6 +630,51 @@ pub fn data_dir() -> PathBuf {
 
 pub fn canonical_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Records a document as the most recent entry, pruning paths that have since
+/// been deleted and keeping the list bounded and duplicate-free.
+pub fn note_recent(recent: &mut Vec<PathBuf>, path: &Path) {
+    let canonical = canonical_path(path);
+    recent.retain(|entry| entry != &canonical && entry.exists());
+    recent.insert(0, canonical);
+    recent.truncate(RECENT_LIMIT);
+}
+
+/// Canonicalizes, de-duplicates, prunes missing files, and caps a recent list
+/// loaded from disk.
+fn normalize_recent(recent: &mut Vec<PathBuf>) {
+    let mut normalized: Vec<PathBuf> = Vec::with_capacity(recent.len().min(RECENT_LIMIT));
+    for entry in recent.drain(..) {
+        let canonical = canonical_path(&entry);
+        if !canonical.exists() || normalized.contains(&canonical) {
+            continue;
+        }
+        normalized.push(canonical);
+        if normalized.len() == RECENT_LIMIT {
+            break;
+        }
+    }
+    *recent = normalized;
+}
+
+/// Menu label for a recent document: the file name, or `parent/file` when
+/// another recent entry shares the same name.
+pub fn recent_label(path: &Path, duplicate: bool) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Untitled".to_string());
+    if duplicate
+        && let Some(parent) = path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+        && !parent.is_empty()
+    {
+        return format!("{parent}/{name}");
+    }
+    name
 }
 
 impl Library {
@@ -1445,12 +1500,14 @@ mod tests {
                 width: 1200.0,
                 height: 800.0,
             }),
+            recent: vec![PathBuf::from("/tmp/two.md")],
         };
         let encoded = serde_json::to_vec(&session).unwrap();
         let decoded: Session = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded.files.len(), 1);
         assert_eq!(decoded.modes[0], ViewMode::Preview);
         assert_eq!(decoded.window.unwrap().width, 1200.0);
+        assert_eq!(decoded.recent, vec![PathBuf::from("/tmp/two.md")]);
     }
 
     #[test]
@@ -1525,6 +1582,91 @@ mod tests {
         assert_eq!(library.file_by_path(&non_canonical).unwrap().id, id);
         assert_eq!(library.ensure_file(&non_canonical), id);
         assert_eq!(library.files.len(), 1);
+    }
+
+    #[test]
+    fn note_recent_orders_dedupes_and_prunes_missing() {
+        let (first, second) = temp_paths();
+        let mut recent = Vec::new();
+        note_recent(&mut recent, &first);
+        note_recent(&mut recent, &second);
+        assert_eq!(
+            recent,
+            vec![canonical_path(&second), canonical_path(&first)]
+        );
+
+        note_recent(&mut recent, &first);
+        assert_eq!(
+            recent,
+            vec![canonical_path(&first), canonical_path(&second)]
+        );
+
+        fs::remove_file(&second).unwrap();
+        note_recent(&mut recent, &first);
+        assert_eq!(recent, vec![canonical_path(&first)]);
+    }
+
+    #[test]
+    fn note_recent_caps_the_list() {
+        let (first, _) = temp_paths();
+        let dir = first.parent().unwrap().join("recent-cap");
+        fs::create_dir_all(&dir).unwrap();
+        let mut recent = Vec::new();
+        for index in 0..12 {
+            let path = dir.join(format!("note-{index}.md"));
+            fs::write(&path, "x").unwrap();
+            note_recent(&mut recent, &path);
+        }
+
+        assert_eq!(recent.len(), RECENT_LIMIT);
+        assert_eq!(recent[0], canonical_path(&dir.join("note-11.md")));
+        assert_eq!(
+            recent[RECENT_LIMIT - 1],
+            canonical_path(&dir.join("note-2.md"))
+        );
+    }
+
+    #[test]
+    fn recent_labels_disambiguate_duplicate_names() {
+        assert_eq!(
+            recent_label(Path::new("/repo/docs/README.md"), false),
+            "README.md"
+        );
+        assert_eq!(
+            recent_label(Path::new("/repo/docs/README.md"), true),
+            "docs/README.md"
+        );
+        assert_eq!(recent_label(Path::new("/README.md"), true), "README.md");
+    }
+
+    #[test]
+    fn loading_prunes_missing_and_duplicate_recent_entries() {
+        let (first, _) = temp_paths();
+        let dir = first.parent().unwrap().join("recent-load");
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("gone.md");
+        let session = serde_json::json!({
+            "files": [first],
+            "active": 0,
+            "modes": ["Preview"],
+            "recent": [missing, first, first],
+        });
+        fs::write(
+            dir.join("session.json"),
+            serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+
+        let store = Store::at(dir);
+
+        assert_eq!(store.session.recent, vec![canonical_path(&first)]);
+    }
+
+    #[test]
+    fn session_without_recent_loads_empty() {
+        let parsed: Session =
+            serde_json::from_str(r#"{"files":[],"active":0,"modes":[]}"#).unwrap();
+        assert!(parsed.recent.is_empty());
     }
 
     #[test]

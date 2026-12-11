@@ -77,6 +77,9 @@ impl Shelfmark {
         };
 
         for doc in &self.docs {
+            if doc.untitled {
+                continue;
+            }
             seen.insert(doc.path.clone());
             items.push(make_item(&doc.path, &doc.title, true));
         }
@@ -452,6 +455,121 @@ impl Shelfmark {
                                         this.confirm_start_fresh(cx);
                                     })),
                             ),
+                    ),
+            )
+    }
+
+    pub(super) fn render_about_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().colors;
+        let extra = crate::theme::extra(self.dark_mode);
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.overlay)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.show_about = false;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(440.))
+                    .p(px(24.))
+                    .rounded(px(8.))
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .child(crate::logo::logo_img(56.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(22.))
+                                            .font_semibold()
+                                            .text_color(theme.foreground)
+                                            .child("Shelfmark"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(extra.on_surface_variant)
+                                            .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(extra.on_surface_variant)
+                            .child("A native macOS Markdown reader with a reference-only virtual library."),
+                    )
+                    .child(div().h(px(1.)).w_full().bg(extra.outline_variant))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .text_size(px(12.))
+                            .text_color(extra.on_surface_variant)
+                            .child("Copyright © 2026 Balveer Dhanoriya")
+                            .child("MIT License"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(18.))
+                            .child(
+                                div()
+                                    .id("about-repository")
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .text_color(theme.link)
+                                    .hover(|style| style.text_color(theme.link_hover))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.open_url(REPOSITORY_URL)
+                                    }))
+                                    .child("Repository"),
+                            )
+                            .child(
+                                div()
+                                    .id("about-issues")
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .text_color(theme.link)
+                                    .hover(|style| style.text_color(theme.link_hover))
+                                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(ISSUES_URL)))
+                                    .child("Report an Issue"),
+                            ),
+                    )
+                    .child(
+                        div().flex().justify_end().child(
+                            Button::new("about-close")
+                                .primary()
+                                .label("Done")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_about = false;
+                                    this.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                })),
+                        ),
                     ),
             )
     }
