@@ -19,6 +19,13 @@ impl Shelfmark {
             })
             .unwrap_or_else(|| "No file open".to_string());
         let active_path = doc.filter(|doc| !doc.untitled).map(|doc| doc.path.clone());
+        let click_path = active_path.clone();
+        let key_path = active_path.clone();
+        let reveal_label = active_path
+            .as_ref()
+            .map(|path| format!("Reveal {} in Finder", path.display()))
+            .unwrap_or_else(|| "No file open".to_string());
+        let ring = theme.ring;
         let words = match doc {
             Some(doc) if !doc.loading && !doc.missing => doc.content.split_whitespace().count(),
             _ => 0,
@@ -54,25 +61,50 @@ impl Shelfmark {
                     .gap(px(8.))
                     .flex_1()
                     .min_w_0()
-                    .child(
-                        div()
+                    .child({
+                        let mut control = div()
                             .id("status-path")
+                            .relative()
                             .min_w_0()
                             .overflow_hidden()
                             .truncate()
                             .cursor_pointer()
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_size(crate::theme::chrome_text(11.5))
+                            .role(Role::Button)
+                            .aria_label(reveal_label)
+                            .border_1()
+                            .border_color(hsla(0., 0., 0., 0.))
+                            .rounded(px(3.))
+                            .px(px(3.))
+                            .focus_visible(move |style| style.border_color(ring))
                             .on_click(cx.listener(move |_, _, _, _| {
-                                if let Some(path) = &active_path {
+                                if let Some(path) = &click_path {
                                     let _ = std::process::Command::new("open")
                                         .arg("-R")
                                         .arg(path)
                                         .spawn();
                                 }
-                            }))
-                            .child(path),
-                    )
+                            }));
+                        if active_path.is_some() {
+                            control = control
+                                .track_focus(&self.status_focus)
+                                .tab_index(0)
+                                .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _, cx| {
+                                    if !is_activation_key(event) {
+                                        return;
+                                    }
+                                    if let Some(path) = &key_path {
+                                        let _ = std::process::Command::new("open")
+                                            .arg("-R")
+                                            .arg(path)
+                                            .spawn();
+                                    }
+                                    cx.stop_propagation();
+                                }));
+                        }
+                        control.child(path)
+                    })
                     .when_some(warning, |this, (label, icon)| {
                         this.child(
                             div()

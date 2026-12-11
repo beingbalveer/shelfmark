@@ -124,6 +124,9 @@ impl Shelfmark {
                     .px(px(8.))
                     .rounded(px(4.))
                     .cursor_pointer()
+                    .role(Role::ListItem)
+                    .aria_label(item.title.clone())
+                    .aria_selected(selected)
                     .bg(if selected {
                         theme.list_active
                     } else {

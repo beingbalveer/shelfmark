@@ -1,13 +1,22 @@
-use super::{Shelfmark, icon_button};
+use super::{Shelfmark, icon_button, is_activation_key};
 use crate::store::ThemePreference;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, IconName, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::rc::Rc;
 
-type ChoiceHandler = Box<dyn Fn(&mut Shelfmark, &mut Window, &mut Context<Shelfmark>)>;
+type ChoiceHandler = Rc<dyn Fn(&mut Shelfmark, &mut Window, &mut Context<Shelfmark>)>;
 
 impl Shelfmark {
+    fn settings_focus_handle(&self, id: &'static str, cx: &Context<Self>) -> FocusHandle {
+        self.settings_choice_focus
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
     pub(super) fn set_theme_preference(
         &mut self,
         preference: ThemePreference,
@@ -112,6 +121,14 @@ impl Shelfmark {
 
         let choice =
             |label: &'static str, active: bool, id: &'static str, on_click: ChoiceHandler| {
+                let focus = self.settings_focus_handle(id, cx);
+                let ring = if active {
+                    theme.primary_foreground
+                } else {
+                    theme.ring
+                };
+                let click = Rc::clone(&on_click);
+                let keyed = on_click;
                 div()
                     .id(id)
                     .flex_1()
@@ -129,11 +146,29 @@ impl Shelfmark {
                     } else {
                         extra.on_surface_variant
                     })
+                    .track_focus(&focus)
+                    .tab_index(0)
+                    .role(Role::RadioButton)
+                    .aria_label(label)
+                    .aria_toggled(if active {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+                    .border_1()
+                    .border_color(hsla(0., 0., 0., 0.))
+                    .focus_visible(move |style| style.border_color(ring))
                     .when(active, |this| this.bg(theme.primary))
                     .when(!active, |this| {
                         this.hover(|style| style.bg(theme.list_hover).text_color(theme.foreground))
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| click(this, window, cx)))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if is_activation_key(event) {
+                            keyed(this, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .child(label)
             };
 
@@ -164,8 +199,10 @@ impl Shelfmark {
                     .child(label)
             };
 
-        let group = |width: f32| {
+        let group = |width: f32, id: &'static str| {
             div()
+                .id(id)
+                .role(Role::RadioGroup)
                 .w(px(width))
                 .h(crate::theme::chrome_metric(26.))
                 .flex_shrink_0()
@@ -178,12 +215,12 @@ impl Shelfmark {
                 .bg(extra.surface_container)
         };
 
-        let theme_choices = group(186.)
+        let theme_choices = group(186., "settings-theme-group")
             .child(choice(
                 "System",
                 active_theme == ThemePreference::System,
                 "settings-theme-system",
-                Box::new(|this, window, cx| {
+                Rc::new(|this, window, cx| {
                     this.set_theme_preference(ThemePreference::System, window, cx)
                 }),
             ))
@@ -191,7 +228,7 @@ impl Shelfmark {
                 "Light",
                 active_theme == ThemePreference::Light,
                 "settings-theme-light",
-                Box::new(|this, window, cx| {
+                Rc::new(|this, window, cx| {
                     this.set_theme_preference(ThemePreference::Light, window, cx)
                 }),
             ))
@@ -199,7 +236,7 @@ impl Shelfmark {
                 "Dark",
                 active_theme == ThemePreference::Dark,
                 "settings-theme-dark",
-                Box::new(|this, window, cx| {
+                Rc::new(|this, window, cx| {
                     this.set_theme_preference(ThemePreference::Dark, window, cx)
                 }),
             ));
@@ -219,7 +256,7 @@ impl Shelfmark {
                 "−",
                 "settings-size-decrease",
                 font_size > crate::store::FONT_SIZE_MIN,
-                Box::new(|this, window, cx| this.step_font_size(-1.0, window, cx)),
+                Rc::new(|this, window, cx| this.step_font_size(-1.0, window, cx)),
             ))
             .child(
                 div()
@@ -234,7 +271,7 @@ impl Shelfmark {
                 "+",
                 "settings-size-increase",
                 font_size < crate::store::FONT_SIZE_MAX,
-                Box::new(|this, window, cx| this.step_font_size(1.0, window, cx)),
+                Rc::new(|this, window, cx| this.step_font_size(1.0, window, cx)),
             ));
 
         let preset = |label: &'static str, value: f32, id: &'static str| {
@@ -265,7 +302,7 @@ impl Shelfmark {
                 .child(label)
         };
 
-        let size_presets = group(150.)
+        let size_presets = group(150., "settings-size-presets")
             .h(crate::theme::chrome_metric(22.))
             .child(preset("14", 14.0, "settings-size-compact"))
             .child(preset("16", 16.0, "settings-size-default"))
@@ -279,12 +316,12 @@ impl Shelfmark {
             .child(size_stepper)
             .child(size_presets);
 
-        let interface_choices = group(186.)
+        let interface_choices = group(186., "settings-interface-group")
             .child(choice(
                 "Small",
                 (ui_scale - crate::store::UI_SCALE_SMALL).abs() < 0.01,
                 "settings-ui-small",
-                Box::new(|this, window, cx| {
+                Rc::new(|this, window, cx| {
                     this.set_ui_scale(crate::store::UI_SCALE_SMALL, window, cx)
                 }),
             ))
@@ -292,7 +329,7 @@ impl Shelfmark {
                 "Default",
                 (ui_scale - crate::store::UI_SCALE_DEFAULT).abs() < 0.01,
                 "settings-ui-default",
-                Box::new(|this, window, cx| {
+                Rc::new(|this, window, cx| {
                     this.set_ui_scale(crate::store::UI_SCALE_DEFAULT, window, cx)
                 }),
             ))
@@ -300,7 +337,7 @@ impl Shelfmark {
                 "Large",
                 (ui_scale - crate::store::UI_SCALE_LARGE).abs() < 0.01,
                 "settings-ui-large",
-                Box::new(|this, window, cx| {
+                Rc::new(|this, window, cx| {
                     this.set_ui_scale(crate::store::UI_SCALE_LARGE, window, cx)
                 }),
             ));
@@ -316,6 +353,9 @@ impl Shelfmark {
                 .text_color(extra.on_surface_variant)
                 .child(label)
         };
+
+        let restore_focus = self.settings_focus_handle("settings-restore", cx);
+        let restore_ring = theme.ring;
 
         div()
             .absolute()
@@ -577,10 +617,29 @@ impl Shelfmark {
                                             .cursor_pointer()
                                             .text_size(crate::theme::chrome_text(11.5))
                                             .text_color(extra.on_surface_variant)
+                                            .track_focus(&restore_focus)
+                                            .tab_index(0)
+                                            .role(Role::Button)
+                                            .aria_label("Restore Defaults")
+                                            .border_1()
+                                            .border_color(hsla(0., 0., 0., 0.))
+                                            .rounded(px(3.))
+                                            .px(px(4.))
+                                            .focus_visible(move |style| {
+                                                style.border_color(restore_ring)
+                                            })
                                             .hover(|style| style.text_color(theme.foreground))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.restore_settings_defaults(window, cx)
                                             }))
+                                            .on_key_down(cx.listener(
+                                                |this, event: &KeyDownEvent, window, cx| {
+                                                    if is_activation_key(event) {
+                                                        this.restore_settings_defaults(window, cx);
+                                                        cx.stop_propagation();
+                                                    }
+                                                },
+                                            ))
                                             .child("Restore Defaults"),
                                     )
                                     .child(

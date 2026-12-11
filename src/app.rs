@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -241,6 +242,7 @@ struct Document {
     /// A draft that has never been written to disk. Its path is a synthetic
     /// identity, so it is skipped by persistence, disk polling, and the library.
     untitled: bool,
+    focus_handle: FocusHandle,
     content: String,
     dirty: DirtyMarker,
     /// Bumped whenever `content` changes; async preview work only applies when
@@ -323,6 +325,15 @@ pub struct Shelfmark {
     /// closed tab from a new one.
     next_document_id: u64,
     focus_handle: FocusHandle,
+    /// Stable focus handles for the status-bar path control.
+    status_focus: FocusHandle,
+    /// Focus handles for sidebar rows, keyed by the visible-row model. Pruned
+    /// to the rows rendered in the current frame.
+    sidebar_row_focus: RefCell<HashMap<sidebar::SidebarRowId, FocusHandle>>,
+    /// Focus handles for the settings dialog's radio-style choices.
+    settings_choice_focus: RefCell<HashMap<&'static str, FocusHandle>>,
+    /// Focus handles for the empty-state and recent-file rows.
+    empty_state_focus: RefCell<HashMap<String, FocusHandle>>,
     dark_mode: bool,
     font_size: f32,
     ui_scale: f32,
@@ -470,7 +481,6 @@ impl Shelfmark {
             });
 
         let focus_handle = cx.focus_handle();
-
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in document"));
         let find_subscription =
             cx.subscribe_in(&find_input, window, |this, _, event, _window, cx| {
@@ -484,7 +494,7 @@ impl Shelfmark {
                 }
             });
         let outline_focus = cx.focus_handle();
-
+        let status_focus = cx.focus_handle();
         let expanded_folders = store
             .library
             .folders
@@ -526,6 +536,10 @@ impl Shelfmark {
             active: 0,
             next_document_id: 1,
             focus_handle,
+            status_focus,
+            sidebar_row_focus: RefCell::new(HashMap::new()),
+            settings_choice_focus: RefCell::new(HashMap::new()),
+            empty_state_focus: RefCell::new(HashMap::new()),
             dark_mode,
             font_size,
             ui_scale,
@@ -759,6 +773,7 @@ impl Shelfmark {
                 path,
                 title: title.into(),
                 untitled: false,
+                focus_handle: cx.focus_handle(),
                 content: String::new(),
                 dirty: DirtyMarker::new(""),
                 revision: 0,
@@ -1145,6 +1160,7 @@ impl Shelfmark {
             path,
             title: title.into(),
             untitled: false,
+            focus_handle: cx.focus_handle(),
             content: String::new(),
             dirty: DirtyMarker::new(""),
             revision: 0,
@@ -1445,6 +1461,7 @@ impl Shelfmark {
             path,
             title: title.clone().into(),
             untitled: true,
+            focus_handle: cx.focus_handle(),
             content: String::new(),
             dirty: DirtyMarker::new(""),
             revision: 0,
@@ -3237,6 +3254,7 @@ fn icon_button(
         .size(px(box_size))
         .rounded(px(if box_size >= 26. { 6. } else { 4. }))
         .tooltip(tooltip)
+        .accessibility_label(tooltip)
         .icon(Icon::new(icon))
 }
 
@@ -3249,6 +3267,30 @@ fn save_target(path: &Path) -> PathBuf {
             canonical_path(parent).join(name)
         }
         _ => path.to_path_buf(),
+    }
+}
+
+/// Enter and Space activate a focused custom control, matching a native button.
+fn is_activation_key(event: &KeyDownEvent) -> bool {
+    matches!(event.keystroke.key.as_str(), "enter" | "space")
+}
+
+/// Inset focus ring for elements whose border is already used by the design
+/// (tabs), so focus does not shift layout or repaint the right-hand divider.
+fn focus_ring_shadow(color: Hsla) -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(px(0.), px(0.), color)
+            .spread_radius(px(1.))
+            .inset(),
+    ]
+}
+
+/// Accessible tab name: the visible disambiguated title plus its dirty state.
+fn tab_accessibility_label(label: &str, dirty: bool) -> String {
+    if dirty {
+        format!("{label}, unsaved")
+    } else {
+        label.to_string()
     }
 }
 fn active_after_removal(active: usize, removed: usize, remaining: usize) -> usize {
@@ -3478,7 +3520,7 @@ impl Render for Shelfmark {
 
         let mut workspace = div().flex().flex_1().min_h_0();
         if self.sidebar_visible {
-            workspace = workspace.child(self.render_sidebar(cx));
+            workspace = workspace.child(self.render_sidebar(window, cx));
         }
         let workspace = workspace.child(
             div()
@@ -3618,7 +3660,7 @@ mod tests {
         DirtyMarker, DiskChange, DiskObservation, InlineFolderEdit, MAX_PREVIEW_BYTES,
         active_after_removal, cancel_folder_draft, classify_disk_change, commit_folder_draft,
         content::preview_markdown, content_hash, file_needs_plain_text, free_untitled_number,
-        library_changed, load_document, skipped_drop_message,
+        library_changed, load_document, skipped_drop_message, tab_accessibility_label,
     };
     use crate::links::is_markdown;
     use crate::store::Library;
@@ -3752,6 +3794,19 @@ mod tests {
         assert_eq!(
             disambiguated_name(Path::new("/README.md"), "README", true),
             "README"
+        );
+    }
+
+    #[test]
+    fn tab_labels_report_dirty_state_and_duplicate_context() {
+        assert_eq!(tab_accessibility_label("Notes", false), "Notes");
+        assert_eq!(tab_accessibility_label("Notes", true), "Notes, unsaved");
+        assert_eq!(
+            tab_accessibility_label(
+                &disambiguated_name(Path::new("/repos/api/README.md"), "README", true),
+                false
+            ),
+            "api/README"
         );
     }
 

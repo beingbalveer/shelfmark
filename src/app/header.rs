@@ -43,6 +43,9 @@ impl Shelfmark {
             let label = self.tab_label(doc);
             let drag_label = label.clone();
             let drag_path = doc.path.clone();
+            let aria_label = tab_accessibility_label(&label, dirty);
+            let close_label = format!("Close {label}");
+            let focus_handle = doc.focus_handle.clone();
 
             tabs.push(
                 div()
@@ -70,6 +73,15 @@ impl Shelfmark {
                         tab_theme.tab_foreground
                     })
                     .cursor_pointer()
+                    .track_focus(&focus_handle)
+                    .tab_index(0)
+                    .role(Role::Tab)
+                    .aria_selected(active)
+                    .aria_label(aria_label)
+                    .focus_visible(move |style| style.shadow(focus_ring_shadow(tab_theme.ring)))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        this.handle_tab_key(index, event, window, cx)
+                    }))
                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                         window.prevent_default();
                     })
@@ -157,24 +169,20 @@ impl Shelfmark {
                         )
                     })
                     .child(
-                        div()
-                            .id(("close-tab", index))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(18.))
-                            .rounded(px(4.))
-                            .text_color(tab_theme.muted_foreground)
-                            .hover(|style| {
-                                style
-                                    .bg(tab_theme.background)
-                                    .text_color(tab_theme.foreground)
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.request_close(index, window, cx);
-                                cx.stop_propagation();
-                            }))
-                            .child(Icon::new(IconName::Close).with_size(px(14.))),
+                        icon_button(
+                            cx,
+                            ("close-tab", index),
+                            IconName::Close,
+                            "Close Tab",
+                            14.,
+                            18.,
+                            (tab_theme.muted_foreground, tab_theme.foreground),
+                        )
+                        .accessibility_label(close_label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.request_close(index, window, cx);
+                            cx.stop_propagation();
+                        })),
                     )
                     .into_any_element(),
             );
@@ -356,6 +364,7 @@ impl Shelfmark {
             .child(
                 div()
                     .id("tabs-scroll")
+                    .role(Role::TabList)
                     .flex()
                     .flex_1()
                     .min_w_0()
@@ -376,6 +385,42 @@ impl Shelfmark {
                     ),
             )
             .child(right_actions)
+    }
+
+    fn focus_tab(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(doc) = self.docs.get(index) {
+            doc.focus_handle.focus(window, cx);
+        }
+    }
+
+    fn handle_tab_key(
+        &mut self,
+        index: usize,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.docs.len() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "left" if index > 0 => self.focus_tab(index - 1, window, cx),
+            "right" if index + 1 < self.docs.len() => self.focus_tab(index + 1, window, cx),
+            "left" | "right" => return,
+            "enter" | "space" => {
+                // The close button owns its own activation; only activate the
+                // tab when the tab itself has focus.
+                let tab_owns_focus = window.focused(cx).as_ref()
+                    == self.docs.get(index).map(|doc| &doc.focus_handle);
+                if !tab_owns_focus {
+                    return;
+                }
+                self.activate(index, window, cx);
+            }
+            "delete" | "backspace" => self.request_close(index, window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 
     fn tab_label(&self, doc: &Document) -> String {
