@@ -158,7 +158,7 @@ src/
 ├── store.rs          library/session/settings JSON model
 └── theme.rs          warm-neutral Stitch palette, light and dark
 resources/            canonical AppIcon vector + rendered app icon PNGs (logo: src/logo.rs)
-scripts/              release packaging and debug bundle runner
+scripts/              release packaging, GitHub setup, and debug bundle runner
 tools/                vector icon renderer
 ```
 
