@@ -119,7 +119,7 @@ impl Default for Library {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowRect {
     pub x: f32,
     pub y: f32,

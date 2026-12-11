@@ -16,6 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Save failures for documents, the library, sessions, and settings now appear in the status bar instead of being silently discarded.
 - Writes now create a fresh temp file with `create_new`, sync it, preserve the target's permissions, and rename, so a planted file or symlink at the temp path is not followed.
 - `Library`, `Session`, and `Settings` carry a schema version; a file from a newer Shelfmark is treated as unreadable instead of being reset.
+- Launching a second copy of Shelfmark no longer opens a second writer for the library: it shows a short message and exits, so folder assignments made in one window cannot be overwritten by another.
+- A window restored from a display that has since been unplugged is moved back onto the primary screen instead of opening off-screen.
 
 ## [0.2.0] - 2026-12-09
 

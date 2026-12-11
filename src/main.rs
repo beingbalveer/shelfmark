@@ -1,10 +1,12 @@
 mod app;
 mod fuzzy;
+mod instance;
 mod logo;
 mod menu;
 mod platform;
 mod store;
 mod theme;
+mod window;
 
 use app::{
     CloseTab, Dismiss, HideApp, HideOthers, MinimizeWindow, NextResult, NextTab, OpenFile,
@@ -15,6 +17,11 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 fn main() {
+    // Two copies would each hold their own library and save `library.json`
+    // last-wins, so a second copy must never reach the store. Hold the guard
+    // for the whole run: `app.run` does not return until the app quits.
+    let _instance_lock = acquire_instance_lock();
+
     let app = application().with_assets(assets::Assets);
     app.on_open_urls(platform::enqueue_open_urls);
     app.run(|cx| {
@@ -72,19 +79,34 @@ fn main() {
         let window_bounds = store
             .session
             .window
-            .map(|rect| {
-                WindowBounds::Windowed(Bounds::new(
+            .and_then(|rect| {
+                // GPUI window bounds and display visible bounds are both
+                // screen-local, top-left coordinates, so the stored frame can
+                // be compared with the primary screen's usable area directly.
+                let visible = cx.primary_display()?.visible_bounds();
+                let frame = store::WindowRect {
+                    x: visible.origin.x.into(),
+                    y: visible.origin.y.into(),
+                    width: visible.size.width.into(),
+                    height: visible.size.height.into(),
+                };
+                let rect = window::clamp_window_rect(rect, std::slice::from_ref(&frame));
+                Some(WindowBounds::Windowed(Bounds::new(
                     point(px(rect.x), px(rect.y)),
                     size(px(rect.width), px(rect.height)),
-                ))
+                )))
             })
             .unwrap_or_else(|| {
-                WindowBounds::Windowed(Bounds::centered(None, size(px(1180.), px(800.)), cx))
+                WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(window::DEFAULT_WIDTH), px(window::DEFAULT_HEIGHT)),
+                    cx,
+                ))
             });
 
         let mut window_options = TitleBar::window_options();
         window_options.window_bounds = Some(window_bounds);
-        window_options.window_min_size = Some(size(px(900.), px(600.)));
+        window_options.window_min_size = Some(size(px(window::MIN_WIDTH), px(window::MIN_HEIGHT)));
         if let Some(titlebar) = window_options.titlebar.as_mut() {
             titlebar.traffic_light_position = Some(point(px(14.), px(13.)));
         }
@@ -125,4 +147,44 @@ fn main() {
         })
         .detach();
     });
+}
+
+/// Become the one copy of Shelfmark that may open the store.
+///
+/// `None` means the lock file could not be created or locked (for example an
+/// unwritable data directory). Launch continues because the store already
+/// tolerates failed writes, and refusing to start would be worse than the
+/// race the lock avoids.
+fn acquire_instance_lock() -> Option<instance::InstanceLock> {
+    let path = store::data_dir().join("instance.lock");
+    match instance::InstanceLock::try_acquire(&path) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            eprintln!("shelfmark: already running; only one copy can use the library");
+            report_already_running();
+            std::process::exit(0);
+        }
+        Err(error) => {
+            eprintln!(
+                "shelfmark: could not take instance lock at {}: {error}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// A second launch must say why it is quitting instead of silently doing
+/// nothing. `rfd`'s macOS alert works before the app's run loop starts, so it
+/// can be shown before `app.run`.
+fn report_already_running() {
+    let _ = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Info)
+        .set_title("Shelfmark is already running")
+        .set_description(
+            "Only one copy of Shelfmark can use the library at a time. \
+             Switch to the running window instead.",
+        )
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
 }
