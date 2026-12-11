@@ -21,6 +21,12 @@ struct DragFile {
     name: SharedString,
 }
 
+#[derive(Clone)]
+struct DragFolder {
+    id: u64,
+    name: SharedString,
+}
+
 struct DragPreview {
     name: SharedString,
     offset: Point<Pixels>,
@@ -213,6 +219,24 @@ impl Shelfmark {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
+                            .when(self.root_drop_hover, |this| {
+                                this.bg(theme.primary.opacity(0.08))
+                            })
+                            .on_drop(cx.listener(|this, drag: &DragFolder, _, cx| {
+                                this.move_folder_to(drag.id, None, cx)
+                            }))
+                            .on_drag_move(cx.listener(
+                                |this, event: &DragMoveEvent<DragFolder>, _, cx| {
+                                    let inside = event.bounds.contains(&event.event.position);
+                                    if inside && !this.root_drop_hover {
+                                        this.root_drop_hover = true;
+                                        cx.notify();
+                                    } else if !inside && this.root_drop_hover {
+                                        this.root_drop_hover = false;
+                                        cx.notify();
+                                    }
+                                },
+                            ))
                             .children(root_files)
                             .children(folder_rows)
                             .when(empty, |this| {
@@ -435,6 +459,18 @@ impl Shelfmark {
             rows.push(self.render_folder(child.id, duplicate_stems, cx));
         }
 
+        let drop_hover = self.folder_drop_hover == Some(folder_id);
+        let drop_allowed = self.dragging_folder.is_some_and(|dragged| {
+            self.store
+                .library
+                .can_move_folder(dragged, Some(folder_id))
+                .is_ok()
+        });
+        let drag_folder = DragFolder {
+            id: folder_id,
+            name: folder_name.clone().into(),
+        };
+
         let header = div()
             .id(("folder", folder_id))
             .relative()
@@ -447,6 +483,19 @@ impl Shelfmark {
             .cursor_pointer()
             .text_size(px(13.))
             .text_color(label_color)
+            .when(drop_hover, |this| {
+                this.bg(if drop_allowed {
+                    theme.primary.opacity(0.16)
+                } else {
+                    extra.error.opacity(0.16)
+                })
+                .border_1()
+                .border_color(if drop_allowed {
+                    theme.primary
+                } else {
+                    extra.error
+                })
+            })
             .hover(|style| style.bg(theme.list_hover))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.expanded_folders.contains(&folder_id) {
@@ -456,9 +505,40 @@ impl Shelfmark {
                 }
                 cx.notify();
             }))
+            .on_drag(drag_folder, {
+                let view = cx.entity();
+                move |drag: &DragFolder, position, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.dragging_folder = Some(drag.id);
+                        cx.notify();
+                    });
+                    cx.new(|_| DragPreview {
+                        name: drag.name.clone(),
+                        offset: position,
+                    })
+                }
+            })
             .on_drop(cx.listener(move |this, drag: &DragFile, _, cx| {
                 this.add_to_folder(&drag.path, folder_id, cx)
             }))
+            .on_drop(cx.listener(move |this, drag: &DragFolder, _, cx| {
+                this.move_folder_to(drag.id, Some(folder_id), cx)
+            }))
+            .on_drag_move(
+                cx.listener(move |this, event: &DragMoveEvent<DragFolder>, _, cx| {
+                    let inside = event.bounds.contains(&event.event.position);
+                    if inside {
+                        if this.folder_drop_hover != Some(folder_id) {
+                            this.folder_drop_hover = Some(folder_id);
+                            this.root_drop_hover = false;
+                            cx.notify();
+                        }
+                    } else if this.folder_drop_hover == Some(folder_id) {
+                        this.folder_drop_hover = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_hover(cx.listener(move |this, hovered, _, cx| {
                 if *hovered {
                     this.hovered_folder = Some(folder_id);
@@ -513,67 +593,72 @@ impl Shelfmark {
                     .child(folder_name)
                     .into_any_element()
             })
-            .when(self.hovered_folder == Some(folder_id) && !editing, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right(px(4.))
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(2.))
-                        .px(px(3.))
-                        .rounded(px(3.))
-                        .bg(theme.list_hover)
-                        .child(
-                            div()
-                                .id(("rename-folder", folder_id))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(18.))
-                                .rounded(px(3.))
-                                .hover(|style| style.bg(extra.surface_container))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.start_rename(folder_id, window, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(Icon::new(IconName::Ellipsis).with_size(px(13.))),
-                        )
-                        .child(
-                            div()
-                                .id(("subfolder", folder_id))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(18.))
-                                .rounded(px(3.))
-                                .hover(|style| style.bg(extra.surface_container))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.create_folder(Some(folder_id), window, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(Icon::new(IconName::Plus).with_size(px(13.))),
-                        )
-                        .child(
-                            div()
-                                .id(("delete-folder", folder_id))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(18.))
-                                .rounded(px(3.))
-                                .hover(|style| style.bg(extra.surface_container))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pending_delete_folder = Some(folder_id);
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }))
-                                .child(Icon::new(IconName::Close).with_size(px(12.))),
-                        ),
-                )
-            });
+            .when(
+                self.hovered_folder == Some(folder_id)
+                    && !editing
+                    && self.dragging_folder.is_none(),
+                |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right(px(4.))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .px(px(3.))
+                            .rounded(px(3.))
+                            .bg(theme.list_hover)
+                            .child(
+                                div()
+                                    .id(("rename-folder", folder_id))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(18.))
+                                    .rounded(px(3.))
+                                    .hover(|style| style.bg(extra.surface_container))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_rename(folder_id, window, cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(Icon::new(IconName::Ellipsis).with_size(px(13.))),
+                            )
+                            .child(
+                                div()
+                                    .id(("subfolder", folder_id))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(18.))
+                                    .rounded(px(3.))
+                                    .hover(|style| style.bg(extra.surface_container))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.create_folder(Some(folder_id), window, cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(Icon::new(IconName::Plus).with_size(px(13.))),
+                            )
+                            .child(
+                                div()
+                                    .id(("delete-folder", folder_id))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(18.))
+                                    .rounded(px(3.))
+                                    .hover(|style| style.bg(extra.surface_container))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pending_delete_folder = Some(folder_id);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(Icon::new(IconName::Close).with_size(px(12.))),
+                            ),
+                    )
+                },
+            );
 
         let mut container = div().flex().flex_col().gap(px(2.)).child(header);
         if expanded {

@@ -1,11 +1,15 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 240.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 220.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 420.0;
+
+/// Deepest allowed folder nesting. A root folder sits at depth 0, so a chain
+/// of nine folders (root plus eight children) is the limit.
+pub const MAX_FOLDER_DEPTH: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
@@ -77,6 +81,20 @@ pub struct Folder {
     pub id: u64,
     pub name: String,
     pub parent: Option<u64>,
+}
+
+/// Why a folder reparent request was refused. The library is left untouched
+/// whenever a move is rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderMoveError {
+    /// The folder or the target parent does not exist.
+    NotFound,
+    /// The folder cannot become its own parent.
+    IntoItself,
+    /// The target folder lives inside the folder being moved.
+    IntoDescendant,
+    /// The move would push the subtree past [`MAX_FOLDER_DEPTH`].
+    TooDeep,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -401,6 +419,114 @@ impl Library {
             .iter()
             .filter(|folder| folder.parent == Some(parent))
             .collect()
+    }
+
+    fn folder(&self, id: u64) -> Option<&Folder> {
+        self.folders.iter().find(|folder| folder.id == id)
+    }
+
+    /// Nesting depth of a folder; a root folder is at depth 0. Ancestor walks
+    /// stop at the first repeated folder so hand-edited cyclic parent data
+    /// cannot hang the caller.
+    pub fn folder_depth(&self, folder_id: u64) -> usize {
+        let mut depth = 0;
+        let mut cursor = folder_id;
+        let mut visited = HashSet::new();
+        visited.insert(cursor);
+        while let Some(parent) = self.folder(cursor).and_then(|folder| folder.parent) {
+            if !visited.insert(parent) {
+                break;
+            }
+            depth += 1;
+            cursor = parent;
+        }
+        depth
+    }
+
+    /// Whether `folder_id` sits anywhere below `ancestor_id`. The walk is
+    /// cycle-safe, so corrupt parent data cannot loop forever.
+    pub fn is_folder_descendant(&self, folder_id: u64, ancestor_id: u64) -> bool {
+        let mut cursor = folder_id;
+        let mut visited = HashSet::new();
+        visited.insert(cursor);
+        while let Some(parent) = self.folder(cursor).and_then(|folder| folder.parent) {
+            if parent == ancestor_id {
+                return true;
+            }
+            if !visited.insert(parent) {
+                return false;
+            }
+            cursor = parent;
+        }
+        false
+    }
+
+    /// Height of a folder subtree; a leaf is 0, its parent 1. The traversal
+    /// keeps a visited set so cyclic data terminates.
+    pub fn subtree_height(&self, folder_id: u64) -> usize {
+        let mut height = 0;
+        let mut stack = vec![(folder_id, 0usize)];
+        let mut visited = HashSet::new();
+        while let Some((id, level)) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            height = height.max(level);
+            for child in self.children(id) {
+                if !visited.contains(&child.id) {
+                    stack.push((child.id, level + 1));
+                }
+            }
+        }
+        height
+    }
+
+    /// Checks a reparent request without mutating anything.
+    pub fn can_move_folder(
+        &self,
+        folder_id: u64,
+        new_parent: Option<u64>,
+    ) -> Result<(), FolderMoveError> {
+        if self.folder(folder_id).is_none() {
+            return Err(FolderMoveError::NotFound);
+        }
+        match new_parent {
+            Some(parent) if parent == folder_id => return Err(FolderMoveError::IntoItself),
+            Some(parent) => {
+                if self.folder(parent).is_none() {
+                    return Err(FolderMoveError::NotFound);
+                }
+                if self.is_folder_descendant(parent, folder_id) {
+                    return Err(FolderMoveError::IntoDescendant);
+                }
+            }
+            None => {}
+        }
+
+        let target_depth = new_parent
+            .map(|parent| self.folder_depth(parent) + 1)
+            .unwrap_or(0);
+        if target_depth + self.subtree_height(folder_id) > MAX_FOLDER_DEPTH {
+            return Err(FolderMoveError::TooDeep);
+        }
+        Ok(())
+    }
+
+    /// Reparents a folder after validating the move. Only `Folder.parent`
+    /// changes: sibling order, folder membership, and files stay untouched.
+    pub fn move_folder(
+        &mut self,
+        folder_id: u64,
+        new_parent: Option<u64>,
+    ) -> Result<(), FolderMoveError> {
+        self.can_move_folder(folder_id, new_parent)?;
+        let folder = self
+            .folders
+            .iter_mut()
+            .find(|folder| folder.id == folder_id)
+            .expect("validated folder exists");
+        folder.parent = new_parent;
+        Ok(())
     }
 
     pub fn files_in_folder(&self, folder_id: u64) -> Vec<&LibraryFile> {
@@ -767,5 +893,180 @@ mod tests {
         assert_eq!(loaded.session.modes, vec![ViewMode::Edit]);
         assert_eq!(loaded.session.window.unwrap().width, 800.0);
         assert_eq!(loaded.settings.theme, ThemePreference::Dark);
+    }
+
+    #[test]
+    fn moving_a_folder_reparents_it_without_reordering() {
+        let mut library = Library::default();
+        let target = library.create_folder(None);
+        let moved = library.create_folder(None);
+        let order: Vec<u64> = library.folders.iter().map(|folder| folder.id).collect();
+
+        library.move_folder(moved, Some(target)).unwrap();
+
+        assert_eq!(library.folder(moved).unwrap().parent, Some(target));
+        assert_eq!(library.folder(target).unwrap().parent, None);
+        assert_eq!(
+            library
+                .folders
+                .iter()
+                .map(|folder| folder.id)
+                .collect::<Vec<_>>(),
+            order
+        );
+    }
+
+    #[test]
+    fn dropping_a_folder_on_itself_is_rejected() {
+        let mut library = Library::default();
+        let parent = library.create_folder(None);
+        let folder = library.create_folder(Some(parent));
+        let parents: Vec<Option<u64>> = library.folders.iter().map(|f| f.parent).collect();
+
+        assert_eq!(
+            library.move_folder(folder, Some(folder)),
+            Err(FolderMoveError::IntoItself)
+        );
+
+        assert_eq!(
+            library.folders.iter().map(|f| f.parent).collect::<Vec<_>>(),
+            parents
+        );
+    }
+
+    #[test]
+    fn dropping_a_folder_into_its_descendant_is_rejected() {
+        let mut library = Library::default();
+        let a = library.create_folder(None);
+        let b = library.create_folder(Some(a));
+        let c = library.create_folder(Some(b));
+        let parents: Vec<Option<u64>> = library.folders.iter().map(|f| f.parent).collect();
+
+        assert!(library.is_folder_descendant(c, a));
+        assert!(library.is_folder_descendant(b, a));
+        assert!(!library.is_folder_descendant(a, c));
+
+        assert_eq!(
+            library.move_folder(a, Some(c)),
+            Err(FolderMoveError::IntoDescendant)
+        );
+        assert_eq!(
+            library.move_folder(a, Some(b)),
+            Err(FolderMoveError::IntoDescendant)
+        );
+        assert_eq!(
+            library.folders.iter().map(|f| f.parent).collect::<Vec<_>>(),
+            parents
+        );
+    }
+
+    #[test]
+    fn depth_cap_allows_the_last_level_and_rejects_one_more() {
+        let mut library = Library::default();
+        let other = library.create_folder(None);
+        let root = library.create_folder(None);
+        let mut parent = root;
+        let mut chain = Vec::new();
+        for _ in 0..8 {
+            let child = library.create_folder(Some(parent));
+            chain.push(child);
+            parent = child;
+        }
+
+        assert_eq!(library.folder_depth(root), 0);
+        assert_eq!(library.folder_depth(parent), 8);
+        assert_eq!(library.subtree_height(root), 8);
+        assert_eq!(library.subtree_height(parent), 0);
+
+        // The chain starts in a root folder at depth 0. Moving it under
+        // `other` adds one level and pushes the leaf to depth 9.
+        assert_eq!(
+            library.move_folder(root, Some(other)),
+            Err(FolderMoveError::TooDeep)
+        );
+        // Its first child has height 7, so one level under `other` lands the
+        // leaf exactly at the cap.
+        library.move_folder(chain[0], Some(other)).unwrap();
+        assert_eq!(library.folder_depth(parent), MAX_FOLDER_DEPTH);
+    }
+
+    #[test]
+    fn moving_a_folder_to_root_clears_its_parent() {
+        let mut library = Library::default();
+        let parent = library.create_folder(None);
+        let folder = library.create_folder(Some(parent));
+
+        library.move_folder(folder, None).unwrap();
+
+        assert_eq!(library.folder(folder).unwrap().parent, None);
+        assert!(library.root_folders().iter().any(|f| f.id == folder));
+    }
+
+    #[test]
+    fn moved_folder_parents_persist_across_reload() {
+        let (first, _) = temp_paths();
+        let dir = first.parent().unwrap().join("store-reparent");
+        fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::at(dir.clone());
+        let target = store.library.create_folder(None);
+        let moved = store.library.create_folder(None);
+        store.library.move_folder(moved, Some(target)).unwrap();
+        store.library.add_file_to_folder(&first, moved);
+        store.save_library();
+
+        let loaded = Store::at(dir.clone());
+
+        assert_eq!(loaded.library.folder(moved).unwrap().parent, Some(target));
+        assert_eq!(loaded.library.files_in_folder(moved).len(), 1);
+        assert!(loaded.library.files[0].folders.contains(&moved));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn moving_a_folder_keeps_its_files_attached() {
+        let (first, second) = temp_paths();
+        let mut library = Library::default();
+        let target = library.create_folder(None);
+        let moved = library.create_folder(None);
+        library.add_file_to_folder(&first, moved);
+        library.add_file_to_folder(&second, moved);
+
+        library.move_folder(moved, Some(target)).unwrap();
+
+        assert_eq!(library.files_in_folder(moved).len(), 2);
+        assert!(library.files.iter().all(|file| !file.in_inbox));
+        assert!(first.exists());
+        assert!(second.exists());
+    }
+
+    #[test]
+    fn cyclic_parent_data_terminates_the_helpers() {
+        let mut library = Library {
+            next_id: 2,
+            folders: vec![
+                Folder {
+                    id: 1,
+                    name: "A".into(),
+                    parent: Some(2),
+                },
+                Folder {
+                    id: 2,
+                    name: "B".into(),
+                    parent: Some(1),
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(library.folder_depth(1), 1);
+        assert!(library.is_folder_descendant(1, 2));
+        assert_eq!(library.subtree_height(1), 1);
+        assert_eq!(
+            library.move_folder(1, Some(2)),
+            Err(FolderMoveError::IntoDescendant)
+        );
+        assert_eq!(library.move_folder(1, None), Ok(()));
+        assert_eq!(library.folder(1).unwrap().parent, None);
     }
 }
