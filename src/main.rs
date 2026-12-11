@@ -107,7 +107,7 @@ fn main() {
                     width: bounds.size.width.into(),
                     height: bounds.size.height.into(),
                 });
-                store.save_session();
+                let _ = store.save_session();
 
                 if platform::has_unsaved() {
                     platform::request_quit();

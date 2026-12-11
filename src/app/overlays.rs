@@ -432,6 +432,69 @@ impl Shelfmark {
             )
     }
 
+    pub(super) fn render_start_fresh_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().colors;
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.overlay)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.pending_start_fresh = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(460.))
+                    .p(px(20.))
+                    .rounded(px(6.))
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .child("Start a new library?"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme.muted_foreground)
+                            .child("Shelfmark could not read the library file. Starting fresh writes an empty library; the unreadable file is kept beside it so its contents can still be recovered by hand. Markdown files are not touched."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("start-fresh-cancel")
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_start_fresh = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("start-fresh-confirm")
+                                    .danger()
+                                    .label("Start Fresh")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_start_fresh(cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
     pub(super) fn render_quit_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().colors;
         let dirty = self.docs.iter().filter(|doc| doc.is_dirty()).count();

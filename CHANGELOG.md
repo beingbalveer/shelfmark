@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- A persistent recovery banner when `library.json` cannot be read, with **Restore Backup**, **Start Fresh…** (confirmed), and **Open Data Folder**. The unreadable file is never overwritten until the user chooses.
+- `library.json.bak` keeps the previous good library before every save; **Restore Backup** loads it.
+
+### Fixed
+
+- Save failures for documents, the library, sessions, and settings now appear in the status bar instead of being silently discarded.
+- Writes now create a fresh temp file with `create_new`, sync it, preserve the target's permissions, and rename, so a planted file or symlink at the temp path is not followed.
+- `Library`, `Session`, and `Settings` carry a schema version; a file from a newer Shelfmark is treated as unreadable instead of being reset.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
