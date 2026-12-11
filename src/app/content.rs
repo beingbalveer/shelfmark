@@ -585,124 +585,13 @@ impl Shelfmark {
     }
 }
 
-/// Rewrites `)9`-style citation markers to Unicode superscripts for preview
-/// only. Fenced blocks and inline code spans are left untouched, and the
-/// document on disk is never modified.
-pub(super) fn preview_markdown_with_citations(raw: &str) -> SharedString {
-    let mut output = String::with_capacity(raw.len());
-    let mut fence: Option<u8> = None;
-
-    for line in raw.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        let fence_marker = if trimmed.starts_with("```") {
-            Some(b'`')
-        } else if trimmed.starts_with("~~~") {
-            Some(b'~')
-        } else {
-            None
-        };
-
-        if let Some(marker) = fence_marker {
-            if fence == Some(marker) {
-                fence = None;
-            } else if fence.is_none() {
-                fence = Some(marker);
-            }
-            output.push_str(line);
-            continue;
-        }
-
-        if fence.is_some() {
-            output.push_str(line);
-            continue;
-        }
-
-        output.push_str(&superscript_citations(line));
-    }
-
-    output.into()
-}
-
-fn superscript_citations(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    let mut output = String::with_capacity(line.len());
-    let mut code_ticks: Option<usize> = None;
-    let mut index = 0;
-
-    while index < chars.len() {
-        if chars[index] == '`' {
-            let mut run = 1;
-            while index + run < chars.len() && chars[index + run] == '`' {
-                run += 1;
-            }
-            match code_ticks {
-                Some(ticks) if ticks == run => code_ticks = None,
-                None => code_ticks = Some(run),
-                _ => {}
-            }
-            output.extend(chars[index..index + run].iter());
-            index += run;
-            continue;
-        }
-
-        if code_ticks.is_none() && chars[index] == ')' && !(index > 0 && chars[index - 1] == '\\') {
-            let mut end = index + 1;
-            while end < chars.len() && chars[end].is_ascii_digit() {
-                end += 1;
-            }
-            let followed_by_boundary = end == chars.len()
-                || chars[end].is_whitespace()
-                || is_citation_boundary(chars[end]);
-            if end > index + 1 && followed_by_boundary {
-                for digit in &chars[index + 1..end] {
-                    output.push(superscript_digit(*digit));
-                }
-                index = end;
-                continue;
-            }
-        }
-
-        output.push(chars[index]);
-        index += 1;
-    }
-
-    output
-}
-
-fn superscript_digit(digit: char) -> char {
-    match digit {
-        '0' => '⁰',
-        '1' => '¹',
-        '2' => '²',
-        '3' => '³',
-        '4' => '⁴',
-        '5' => '⁵',
-        '6' => '⁶',
-        '7' => '⁷',
-        '8' => '⁸',
-        '9' => '⁹',
-        _ => digit,
-    }
-}
-
-fn is_citation_boundary(value: char) -> bool {
-    value.is_ascii_punctuation()
-        || matches!(
-            value,
-            '…' | '—'
-                | '–'
-                | '“'
-                | '”'
-                | '‘'
-                | '’'
-                | '。'
-                | '，'
-                | '、'
-                | '；'
-                | '：'
-                | '！'
-                | '？'
-        )
+/// Renders the document for preview exactly as written.
+///
+/// Kept as an entry point so the preview pipeline is unit-testable; the
+/// Markdown is passed through unchanged and the file on disk is never
+/// modified.
+pub(super) fn preview_markdown(raw: &str) -> SharedString {
+    raw.into()
 }
 
 fn relative_updated(modified: Option<SystemTime>) -> Option<String> {

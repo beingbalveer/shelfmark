@@ -94,7 +94,7 @@ struct Document {
     path: PathBuf,
     title: SharedString,
     content: String,
-    /// Citation-transformed Markdown handed to the preview text view.
+    /// Markdown handed to the preview text view exactly as written.
     preview: SharedString,
     /// Parsed preview state, kept for the lifetime of the tab so switching
     /// tabs never reparses the document or paints a blank frame.
@@ -117,7 +117,7 @@ impl Document {
     }
 
     fn refresh_preview(&mut self) {
-        self.preview = content::preview_markdown_with_citations(&self.content);
+        self.preview = content::preview_markdown(&self.content);
         self.preview_revision = self.preview_revision.wrapping_add(1);
     }
 }
@@ -348,7 +348,7 @@ impl Shelfmark {
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| "Untitled".into());
             let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
-            let preview = content::preview_markdown_with_citations(&content);
+            let preview = content::preview_markdown(&content);
             restored.push(Document {
                 path: path.clone(),
                 title: title.into(),
@@ -505,7 +505,7 @@ impl Shelfmark {
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| "Untitled".into());
         let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
-        let preview = content::preview_markdown_with_citations(&content);
+        let preview = content::preview_markdown(&content);
 
         self.store.library.ensure_file(&path);
         self.store.save_library();
@@ -839,7 +839,7 @@ impl Shelfmark {
                 changed = true;
             } else {
                 doc.content = content.clone();
-                doc.preview = content::preview_markdown_with_citations(&content);
+                doc.preview = content::preview_markdown(&content);
                 doc.preview_revision = doc.preview_revision.wrapping_add(1);
                 doc.saved_content = content;
                 doc.external_change = false;
@@ -1648,7 +1648,7 @@ impl Render for Shelfmark {
 mod tests {
     use super::{
         InlineFolderEdit, active_after_removal, cancel_folder_draft, commit_folder_draft,
-        content::preview_markdown_with_citations, disambiguated_name, is_markdown, write_atomic,
+        content::preview_markdown, disambiguated_name, is_markdown, write_atomic,
     };
     use crate::store::Library;
     use std::collections::HashSet;
@@ -1798,31 +1798,16 @@ mod tests {
     }
 
     #[test]
-    fn citations_render_as_superscripts() {
-        assert_eq!(
-            preview_markdown_with_citations("Merged 42 PRs)9 and fixed CVE-2025-71176)1."),
-            "Merged 42 PRs⁹ and fixed CVE-2025-71176¹."
-        );
-        assert_eq!(
-            preview_markdown_with_citations("See notes)12, then stop."),
-            "See notes¹², then stop."
-        );
-        assert_eq!(
-            preview_markdown_with_citations("A citation)3"),
-            "A citation³"
-        );
-        assert_eq!(
-            preview_markdown_with_citations("Not a citation)3rd"),
-            "Not a citation)3rd"
-        );
-    }
-
-    #[test]
-    fn citations_skip_inline_and_fenced_code() {
-        let source = "Actual)1 `code)2` and\n\n```text\nfenced)3\n```\n\nDone)4";
-        assert_eq!(
-            preview_markdown_with_citations(source),
-            "Actual¹ `code)2` and\n\n```text\nfenced)3\n```\n\nDone⁴"
-        );
+    fn preview_is_verbatim() {
+        for source in [
+            "see note)3\n",
+            "x)12\n",
+            ")3\n",
+            "```text\n)3\n```\n",
+            "`code)2`\n",
+            "Literal )3 marker",
+        ] {
+            assert_eq!(preview_markdown(source), source);
+        }
     }
 }
