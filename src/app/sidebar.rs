@@ -28,9 +28,9 @@ struct DragFolder {
     name: SharedString,
 }
 
-struct DragPreview {
-    name: SharedString,
-    offset: Point<Pixels>,
+pub(super) struct DragPreview {
+    pub(super) name: SharedString,
+    pub(super) offset: Point<Pixels>,
 }
 
 #[derive(Clone)]

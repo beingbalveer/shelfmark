@@ -37,8 +37,12 @@ impl Shelfmark {
             let dirty = doc.is_dirty();
             let loading = doc.loading;
             let untitled = doc.untitled;
+            let pinned = doc.pinned;
             let tab_theme = theme;
             let tab_group = format!("doc-tab-{index}");
+            let label = self.tab_label(doc);
+            let drag_label = label.clone();
+            let drag_path = doc.path.clone();
 
             tabs.push(
                 div()
@@ -49,9 +53,9 @@ impl Shelfmark {
                     .items_center()
                     .gap(px(6.))
                     .h_full()
-                    .px(px(12.))
+                    .px(px(if pinned { 8. } else { 12. }))
                     .flex_shrink_0()
-                    .max_w(px(300.))
+                    .max_w(px(if pinned { 170. } else { 300. }))
                     .border_r_1()
                     .border_color(tab_theme.border)
                     .shadow_none()
@@ -81,14 +85,37 @@ impl Shelfmark {
                             this.request_close(index, window, cx)
                         }),
                     )
+                    .on_drag(
+                        DragTab { path: drag_path },
+                        move |_: &DragTab, offset, _, cx| {
+                            cx.new(|_| super::sidebar::DragPreview {
+                                name: drag_label.clone().into(),
+                                offset,
+                            })
+                        },
+                    )
+                    .on_drop(cx.listener(move |this, drag: &DragTab, _, cx| {
+                        this.reorder_tab(&drag.path, index, cx)
+                    }))
                     .context_menu(move |menu, _, _| {
-                        menu.menu("Close Other Tabs", Box::new(CloseOtherTabs { index }))
-                            .separator()
-                            .menu_with_disabled(
-                                "Reveal in Finder",
-                                Box::new(RevealTab { index }),
-                                untitled,
-                            )
+                        menu.menu(
+                            if pinned { "Unpin Tab" } else { "Pin Tab" },
+                            Box::new(TogglePinTab { index }),
+                        )
+                        .menu(
+                            "Close Other Tabs",
+                            Box::new(CloseOtherTabs { index: Some(index) }),
+                        )
+                        .menu(
+                            "Close Tabs to the Right",
+                            Box::new(CloseTabsToTheRight { index: Some(index) }),
+                        )
+                        .separator()
+                        .menu_with_disabled(
+                            "Reveal in Finder",
+                            Box::new(RevealTab { index }),
+                            untitled,
+                        )
                     })
                     .child(
                         Icon::new(IconName::FileText)
@@ -99,6 +126,13 @@ impl Shelfmark {
                                 extra.tab_icon
                             }),
                     )
+                    .when(pinned, |this| {
+                        this.child(
+                            Icon::new(IconName::StarFill)
+                                .with_size(px(10.))
+                                .text_color(tab_theme.muted_foreground),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(px(12.5))
@@ -329,7 +363,17 @@ impl Shelfmark {
                     .items_stretch()
                     .overflow_x_scroll()
                     .shadow_none()
-                    .children(tabs),
+                    .children(tabs)
+                    .child(
+                        div()
+                            .id("tab-strip-tail")
+                            .flex_1()
+                            .min_w(px(48.))
+                            .h_full()
+                            .on_drop(cx.listener(|this, drag: &DragTab, _, cx| {
+                                this.reorder_tab_to_end(&drag.path, cx)
+                            })),
+                    ),
             )
             .child(right_actions)
     }

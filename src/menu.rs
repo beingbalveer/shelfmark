@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
 use crate::app::{
-    AddFolder, CloseTab, DecreaseFontSize, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll,
-    EditUndo, ExportPdf, HideApp, HideOthers, IncreaseFontSize, MinimizeWindow, NewFile, NextTab,
-    OpenFile, OpenLogs, OpenRecent, OpenRecentClear, PreviousTab, PrintDocument, QuitApp,
-    ReportIssue, ResetFontSize, SaveAs, SaveFile, ShowAbout, ShowAll, ShowDocumentation,
-    ShowKeyboardShortcuts, ShowSettings, ShowSwitcher, SwitchToTab, ToggleMode, ToggleSidebar,
-    ToggleTheme, ZoomWindow,
+    AddFolder, CloseOtherTabs, CloseTab, CloseTabsToTheRight, DecreaseFontSize, EditCopy, EditCut,
+    EditPaste, EditRedo, EditSelectAll, EditUndo, ExportPdf, HideApp, HideOthers, IncreaseFontSize,
+    MinimizeWindow, NewFile, NextTab, OpenFile, OpenLogs, OpenRecent, OpenRecentClear, PreviousTab,
+    PrintDocument, QuitApp, ReopenClosedTab, ReportIssue, ResetFontSize, SaveAs, SaveFile,
+    ShowAbout, ShowAll, ShowDocumentation, ShowKeyboardShortcuts, ShowSettings, ShowSwitcher,
+    SwitchToTab, ToggleMode, ToggleSidebar, ToggleTheme, ZoomWindow,
 };
 use crate::store::recent_label;
 use gpui_kit::*;
@@ -77,8 +77,16 @@ fn menus(state: &MenuState) -> Vec<Menu> {
             MenuItem::action("Save As…", SaveAs).disabled(!state.has_document),
             MenuItem::action("Export as PDF…", ExportPdf).disabled(!state.has_document),
             MenuItem::action("Print…", PrintDocument).disabled(!state.has_document),
+            MenuItem::action("Reopen Closed Tab", ReopenClosedTab),
             MenuItem::separator(),
             MenuItem::action("Close Tab", CloseTab).disabled(!state.has_document),
+            MenuItem::action("Close Other Tabs", CloseOtherTabs { index: None })
+                .disabled(!state.has_document),
+            MenuItem::action(
+                "Close Tabs to the Right",
+                CloseTabsToTheRight { index: None },
+            )
+            .disabled(!state.has_document),
         ]),
         // The standard input actions are dispatched to the focused element,
         // where the editor registers handlers for them. Do not add an

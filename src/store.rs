@@ -218,6 +218,8 @@ pub struct Session {
     pub files: Vec<PathBuf>,
     pub active: usize,
     pub modes: Vec<ViewMode>,
+    #[serde(default)]
+    pub pinned: Vec<PathBuf>,
     pub window: Option<WindowRect>,
     /// Most recently opened documents, newest first. Canonical paths only.
     #[serde(default)]
@@ -233,6 +235,7 @@ impl Default for Session {
             modes: Vec::new(),
             window: None,
             recent: Vec::new(),
+            pinned: Vec::new(),
         }
     }
 }
@@ -1586,9 +1589,10 @@ mod tests {
 
         let session = Session {
             version: SCHEMA_VERSION,
-            files: vec![PathBuf::from("/tmp/one.md")],
-            active: 0,
-            modes: vec![ViewMode::Preview],
+            files: vec![PathBuf::from("/tmp/one.md"), PathBuf::from("/tmp/two.md")],
+            active: 1,
+            modes: vec![ViewMode::Preview, ViewMode::Edit],
+            pinned: vec![PathBuf::from("/tmp/two.md")],
             window: Some(WindowRect {
                 x: 10.0,
                 y: 20.0,
@@ -1599,10 +1603,24 @@ mod tests {
         };
         let encoded = serde_json::to_vec(&session).unwrap();
         let decoded: Session = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(decoded.files.len(), 1);
-        assert_eq!(decoded.modes[0], ViewMode::Preview);
+        assert_eq!(decoded.files[0], PathBuf::from("/tmp/one.md"));
+        assert_eq!(decoded.files[1], PathBuf::from("/tmp/two.md"));
+        assert_eq!(decoded.modes[1], ViewMode::Edit);
+        assert_eq!(decoded.active, 1);
+        assert_eq!(decoded.pinned, vec![PathBuf::from("/tmp/two.md")]);
         assert_eq!(decoded.window.unwrap().width, 1200.0);
         assert_eq!(decoded.recent, vec![PathBuf::from("/tmp/two.md")]);
+    }
+
+    #[test]
+    fn legacy_session_without_pinned_state_loads_unpinned() {
+        let decoded: Session = serde_json::from_str(
+            r#"{"files":["/tmp/one.md"],"active":0,"modes":["Preview"],"window":null}"#,
+        )
+        .unwrap();
+
+        assert_eq!(decoded.files.len(), 1);
+        assert!(decoded.pinned.is_empty());
     }
 
     #[test]

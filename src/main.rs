@@ -14,9 +14,9 @@ pub use shelfmark::{fuzzy, import, links, logging, store, switcher};
 use app::{
     CloseTab, DecreaseFontSize, Dismiss, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll,
     EditUndo, ExportPdf, HideApp, HideOthers, IncreaseFontSize, MinimizeWindow, NewFile, NextResult,
-    NextTab, OpenFile, PrevResult, PreviousTab, PrintDocument, QuitApp, ResetFontSize, SaveAs,
-    SaveFile, Shelfmark, ShowSettings, ShowSwitcher, SwitchToTab, ToggleMode, ToggleSidebar,
-    ToggleTheme,
+    NextTab, OpenFile, PrevResult, PreviousTab, PrintDocument, QuitApp, ReopenClosedTab,
+    ResetFontSize, SaveAs, SaveFile, Shelfmark, ShowSettings, ShowSwitcher, SwitchToTab,
+    ToggleMode, ToggleSidebar, ToggleTheme,
 };
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
@@ -77,6 +77,7 @@ fn main() {
             KeyBinding::new("cmd-c", EditCopy, None),
             KeyBinding::new("cmd-v", EditPaste, None),
             KeyBinding::new("cmd-a", EditSelectAll, None),
+            KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
             KeyBinding::new("cmd-]", NextTab, None),
             KeyBinding::new("cmd-[", PreviousTab, None),
             KeyBinding::new("ctrl-n", NextResult, None),
@@ -100,6 +101,7 @@ fn main() {
             KeyBinding::new("cmd-9", SwitchToTab { index: 8 }, None),
             KeyBinding::new("escape", Dismiss, None),
             KeyBinding::new("cmd-q", QuitApp, None),
+            KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
         ]);
 
         menu::install(cx, &menu::MenuState::default());

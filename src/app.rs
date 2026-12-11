@@ -23,6 +23,7 @@ mod overlays;
 mod settings;
 mod sidebar;
 mod status;
+mod tabs;
 
 use crate::import::{self};
 use crate::links::{self, LinkError, is_markdown};
@@ -34,6 +35,7 @@ use crate::store::{
 };
 use crate::theme::ExtraColors;
 use crate::watcher::FileWatcher;
+use tabs::{ClosedTab, ReopenStack};
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = shelfmark, no_json)]
@@ -44,6 +46,21 @@ pub struct SwitchToTab {
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = shelfmark, no_json)]
 pub struct CloseOtherTabs {
+    /// `None` targets the active tab, which is what the File menu passes.
+    /// A tab's context menu passes its own index.
+    pub index: Option<usize>,
+}
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = shelfmark, no_json)]
+pub struct CloseTabsToTheRight {
+    /// `None` targets the active tab, which is what the File menu passes.
+    pub index: Option<usize>,
+}
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = shelfmark, no_json)]
+pub struct TogglePinTab {
     pub index: usize,
 }
 
@@ -121,6 +138,7 @@ actions!(
         IncreaseFontSize,
         DecreaseFontSize,
         ResetFontSize,
+        ReopenClosedTab,
         QuitApp
     ]
 );
@@ -241,6 +259,7 @@ struct Document {
     /// Opened from the saved session: a failed load marks the tab missing
     /// instead of removing it.
     restored: bool,
+    pinned: bool,
 }
 
 impl Document {
@@ -253,6 +272,13 @@ impl Document {
         self.dirty.update(&self.content);
         self.revision = self.revision.wrapping_add(1);
     }
+}
+
+/// Drag payload for a tab, identified by path so a reorder survives index
+/// changes while the gesture is in flight.
+#[derive(Clone)]
+struct DragTab {
+    path: PathBuf,
 }
 
 struct InlineFolderEdit {
@@ -327,29 +353,23 @@ pub struct Shelfmark {
     show_about: bool,
 
     session_dirty: bool,
-
-    /// Coalesces watcher events into one refresh.
+    watcher: FileWatcher,
+    watches_ok: bool,
     watcher_task: Task<()>,
-    /// Handles Finder opens, links, and quit requests without polling.
     platform_task: Task<()>,
-    /// Debounced session write.
     session_task: Task<()>,
-    /// Clears a status message after [`STATUS_LIFETIME`].
     status_task: Task<()>,
-    /// Low-frequency safety net while a tab is dirty/missing or a watch failed.
     fallback_task: Task<()>,
     fallback_running: bool,
-
-    watcher: FileWatcher,
-    /// Whether every directory the app needs is currently watched.
-    watches_ok: bool,
+    next_load_id: u64,
     _window_bounds_subscription: Subscription,
     _window_activation_subscription: Subscription,
     _window_appearance_subscription: Subscription,
-    next_load_id: u64,
+
     /// Menu bar state last installed, so unchanged state does not rebuild it.
     installed_menu: crate::menu::MenuState,
     print_job_active: bool,
+    closed_tabs: ReopenStack,
 }
 
 /// Delay before a queued session write runs. Keeping it off the tab-switch
@@ -504,20 +524,21 @@ impl Shelfmark {
             import: None,
             show_about: false,
             session_dirty: false,
+            watcher: FileWatcher::new(watch_sender),
+            watches_ok: false,
             watcher_task: Task::ready(()),
             platform_task: Task::ready(()),
             session_task: Task::ready(()),
             status_task: Task::ready(()),
             fallback_task: Task::ready(()),
             fallback_running: false,
-            watcher: FileWatcher::new(watch_sender),
-            watches_ok: false,
+            next_load_id: 0,
             _window_bounds_subscription: bounds_subscription,
             _window_activation_subscription: activation_subscription,
             _window_appearance_subscription: appearance_subscription,
-            next_load_id: 0,
             installed_menu: crate::menu::MenuState::default(),
             print_job_active: false,
+            closed_tabs: ReopenStack::default(),
         };
 
         app.restore_session(window, cx);
@@ -661,20 +682,26 @@ impl Shelfmark {
     // MARK: - Session & documents
 
     fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.store.session.clone();
+        let active_path = session
+            .files
+            .get(session.active)
+            .map(|path| canonical_path(path));
+        let pinned_paths: HashSet<PathBuf> = session
+            .pinned
+            .iter()
+            .map(|path| canonical_path(path))
+            .collect();
+
         let mut restored = Vec::new();
-        for (index, path) in self.store.session.files.clone().into_iter().enumerate() {
+        for (index, path) in session.files.into_iter().enumerate() {
             let path = canonical_path(&path);
-            let mode = self
-                .store
-                .session
-                .modes
-                .get(index)
-                .copied()
-                .unwrap_or_default();
+            let mode = session.modes.get(index).copied().unwrap_or_default();
             let title = path
                 .file_stem()
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| "Untitled".into());
+            let pinned = pinned_paths.contains(&path);
             restored.push(Document {
                 id: index as u64 + 1,
                 path,
@@ -699,15 +726,19 @@ impl Shelfmark {
                 external_change: false,
                 missing: false,
                 restored: true,
+                pinned,
             });
         }
 
+        // Pinned tabs always live at the left of the strip, in the relative
+        // order the session stored them.
+        restored.sort_by_key(|doc| !doc.pinned);
+
         self.docs = restored;
         self.next_document_id = self.docs.len() as u64 + 1;
-        self.active = self
-            .store
-            .session
-            .active
+        self.active = active_path
+            .and_then(|active_path| self.docs.iter().position(|doc| doc.path == active_path))
+            .unwrap_or(0)
             .min(self.docs.len().saturating_sub(1));
         // An unreadable session file is left untouched; the in-memory state for
         // this run is the default one.
@@ -744,6 +775,12 @@ impl Shelfmark {
             .position(|&index| index == self.active)
             .or_else(|| saved.iter().rposition(|&index| index < self.active))
             .unwrap_or(0);
+        self.store.session.pinned = self
+            .docs
+            .iter()
+            .filter(|doc| !doc.untitled && doc.pinned)
+            .map(|doc| doc.path.clone())
+            .collect();
         self.queue_session_save(cx);
         self.rebuild_menus(cx);
     }
@@ -1039,6 +1076,7 @@ impl Shelfmark {
             .file_stem()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| "Untitled".into());
+        self.closed_tabs.forget(&path);
         self.store.library.ensure_file(&path);
         let result = self.store.save_library();
         self.report_save(result, "library", cx);
@@ -1069,6 +1107,7 @@ impl Shelfmark {
             external_change: false,
             missing: false,
             restored: false,
+            pinned: false,
         });
         let index = self.docs.len() - 1;
         // Switching to the placeholder releases the previous tab's parsed
@@ -1085,10 +1124,28 @@ impl Shelfmark {
         cx.notify();
     }
 
+    /// Captures a tab's path, mode, and scroll offset before it is removed so
+    /// `⌘⇧T` can restore it.
+    fn record_closed_tab(&mut self, index: usize) {
+        let Some(doc) = self.docs.get(index) else {
+            return;
+        };
+        if doc.untitled {
+            return;
+        }
+        let scroll_y = doc.preview_scroll.offset().y;
+        self.closed_tabs.push(ClosedTab {
+            path: doc.path.clone(),
+            mode: doc.mode,
+            scroll_y: Some(scroll_y.into()),
+        });
+    }
+
     fn close_tab_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.docs.len() {
             return;
         }
+        self.record_closed_tab(index);
         self.docs.remove(index);
         self.active = active_after_removal(self.active, index, self.docs.len());
         self.persist_session(cx);
@@ -1098,6 +1155,69 @@ impl Shelfmark {
         // Closing may reveal a tab whose preview/editor was released while it
         // was inactive, so rebuild whatever the new active tab needs.
         self.activate(self.active, window, cx);
+        cx.notify();
+    }
+
+    fn pinned_count(&self) -> usize {
+        self.docs.iter().filter(|doc| doc.pinned).count()
+    }
+
+    fn active_path(&self) -> Option<PathBuf> {
+        self.docs.get(self.active).map(|doc| doc.path.clone())
+    }
+
+    /// Moves a dragged tab onto `to`, keeping pinned tabs inside the leading
+    /// pinned block and the active document active.
+    fn reorder_tab(&mut self, from_path: &Path, to: usize, cx: &mut Context<Self>) {
+        let Some(from) = self.docs.iter().position(|doc| doc.path == from_path) else {
+            return;
+        };
+        let Some(target) = tabs::move_index(from, to, self.pinned_count()) else {
+            return;
+        };
+        if target >= self.docs.len() {
+            return;
+        }
+        let active = self.active_path();
+        let doc = self.docs.remove(from);
+        self.docs.insert(target, doc);
+        if let Some(path) = active
+            && let Some(index) = self.docs.iter().position(|doc| doc.path == path)
+        {
+            self.active = index;
+        }
+        self.persist_session(cx);
+        cx.notify();
+    }
+
+    /// Drops a tab on the empty strip after the last tab.
+    fn reorder_tab_to_end(&mut self, from_path: &Path, cx: &mut Context<Self>) {
+        let Some(last) = self.docs.len().checked_sub(1) else {
+            return;
+        };
+        self.reorder_tab(from_path, last, cx);
+    }
+
+    /// Pins or unpins a tab, sending it to the matching edge of its block.
+    fn toggle_pin(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.docs.len() {
+            return;
+        }
+        let pin = !self.docs[index].pinned;
+        let target = tabs::repin_index(index, self.pinned_count(), pin);
+        if target >= self.docs.len() {
+            return;
+        }
+        let active = self.active_path();
+        self.docs[index].pinned = pin;
+        let doc = self.docs.remove(index);
+        self.docs.insert(target, doc);
+        if let Some(path) = active
+            && let Some(index) = self.docs.iter().position(|doc| doc.path == path)
+        {
+            self.active = index;
+        }
+        self.persist_session(cx);
         cx.notify();
     }
 
@@ -1283,6 +1403,7 @@ impl Shelfmark {
             external_change: false,
             missing: false,
             restored: false,
+            pinned: false,
         });
         let index = self.docs.len() - 1;
         self.attach_editor(index, window, cx);
@@ -2696,12 +2817,20 @@ impl Shelfmark {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if action.index >= self.docs.len() {
+        if self.docs.is_empty() {
             return;
         }
-        let keep_id = self.docs[action.index].id;
+        let index = action.index.unwrap_or(self.active);
+        let Some(keep_id) = self.docs.get(index).map(|doc| doc.id) else {
+            return;
+        };
+        let keep = self.docs[index].path.clone();
         for index in (0..self.docs.len()).rev() {
-            if index != action.index && !self.docs[index].is_dirty() {
+            if self.docs[index].path != keep
+                && !self.docs[index].pinned
+                && !self.docs[index].is_dirty()
+            {
+                self.record_closed_tab(index);
                 self.docs.remove(index);
             }
         }
@@ -2710,8 +2839,83 @@ impl Shelfmark {
         self.persist_session(cx);
         self.sync_watchers();
         self.ensure_fallback(cx);
+        platform::set_unsaved(self.docs.iter().any(|doc| doc.is_dirty()));
         // The kept tab may have been inactive, so its view was released.
         self.activate(active, window, cx);
+        cx.notify();
+    }
+
+    fn action_close_tabs_right(
+        &mut self,
+        action: &CloseTabsToTheRight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.docs.is_empty() {
+            return;
+        }
+        let target = action.index.unwrap_or(self.active);
+        if target >= self.docs.len() {
+            return;
+        }
+        let active = self.active_path();
+        for index in (target + 1..self.docs.len()).rev() {
+            if !self.docs[index].pinned && !self.docs[index].is_dirty() {
+                self.record_closed_tab(index);
+                self.docs.remove(index);
+            }
+        }
+        let next_active = active
+            .and_then(|path| self.docs.iter().position(|doc| doc.path == path))
+            .unwrap_or_else(|| target.min(self.docs.len().saturating_sub(1)));
+        self.active = next_active;
+        self.persist_session(cx);
+        self.sync_watchers();
+        self.ensure_fallback(cx);
+        platform::set_unsaved(self.docs.iter().any(|doc| doc.is_dirty()));
+        self.activate(next_active, window, cx);
+        cx.notify();
+    }
+
+    fn action_toggle_pin(&mut self, action: &TogglePinTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_pin(action.index, cx);
+    }
+
+    fn action_reopen_closed_tab(
+        &mut self,
+        _: &ReopenClosedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut skipped = false;
+        while let Some(entry) = self.closed_tabs.pop() {
+            let path = canonical_path(&entry.path);
+            if !path.exists() {
+                skipped = true;
+                self.set_status_error(
+                    format!("Could not reopen {}: file no longer exists", path.display()),
+                    cx,
+                );
+                continue;
+            }
+            self.open_path(path.clone(), window, cx);
+            let Some(index) = self.docs.iter().position(|doc| doc.path == path) else {
+                return;
+            };
+            if self.docs[index].mode != entry.mode {
+                self.set_mode(entry.mode, window, cx);
+            }
+            if let Some(scroll_y) = entry.scroll_y {
+                self.docs[index]
+                    .preview_scroll
+                    .set_offset(point(px(0.), px(scroll_y)));
+            }
+            cx.notify();
+            return;
+        }
+        if !skipped {
+            self.set_status_error("No closed tabs to reopen", cx);
+        }
         cx.notify();
     }
 
@@ -3232,6 +3436,9 @@ impl Render for Shelfmark {
             .on_action(cx.listener(Self::action_toggle_sidebar))
             .on_action(cx.listener(Self::action_switch_tab))
             .on_action(cx.listener(Self::action_close_others))
+            .on_action(cx.listener(Self::action_close_tabs_right))
+            .on_action(cx.listener(Self::action_toggle_pin))
+            .on_action(cx.listener(Self::action_reopen_closed_tab))
             .on_action(cx.listener(Self::action_reveal_tab))
             .on_action(cx.listener(Self::action_reveal_path))
             .on_action(cx.listener(Self::action_remove_library_file))
