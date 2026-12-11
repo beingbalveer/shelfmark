@@ -2,7 +2,7 @@
 name = "shelfmark"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.100"
 description = "A native macOS Markdown reader and reference-only virtual library built with Rust and GPUI."
 license = "MIT"
 repository = "https://github.com/beingbalveer/shelfmark"
@@ -10,7 +10,10 @@ authors = ["Balveer Dhanoriya <balveer2011@live.in>"]
 publish = false
 
 [dependencies]
+async-channel = "2"
 gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-pre", "component", "assets", "syntect"] }
+markdown = "1"
+notify = "9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rfd = "0.15"
@@ -18,7 +21,11 @@ url = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "0.25"
+libc = "0.2"
 objc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.27"
 
 [profile.release]
 opt-level = 3

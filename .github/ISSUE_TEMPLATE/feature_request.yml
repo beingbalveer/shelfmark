@@ -1,0 +1,33 @@
+name: Feature request
+description: Suggest a change or a new capability for Shelfmark.
+title: "[Feature] "
+labels: ["type/feature"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and where does Shelfmark get in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe what you would like Shelfmark to do instead.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches or workarounds you have tried.
+    validations:
+      required: false
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and non-goals
+      description: What should this change include, and what is explicitly out of scope?
+    validations:
+      required: false

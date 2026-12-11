@@ -1,0 +1,53 @@
+# cargo-deny configuration for Shelfmark.
+#
+# Run locally with `cargo deny check` (cargo-deny 0.22.x). CI runs the same
+# command through EmbarkStudios/cargo-deny-action in the `licenses` job.
+#
+# The graph is restricted to the two macOS targets Shelfmark ships for. The
+# committed Cargo.lock also pins Windows/Linux/wasm-only crates that can never
+# be linked into this app; those are intentionally outside the license,
+# advisory, and duplicate-version gates. See THIRD_PARTY_LICENSES.md for the
+# generated list of the crates that do ship.
+
+[graph]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+all-features = true
+
+[advisories]
+# RustSec advisory database. Vulnerabilities deny by default; unmaintained
+# crates warn until each finding has been reviewed.
+yanked = "warn"
+
+[licenses]
+# Allow-list for the shipped macOS graph. MPL-2.0 is allowed as weak copyleft
+# for unmodified crates.io sources only (currently cbindgen, a build-time
+# dependency, and option-ext, which ships in the binary). If an MPL-2.0 crate
+# is ever patched or vendored, its modified files must be published and the
+# change reviewed before continuing to allow it here.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# ISC stays allowed for future macOS dependencies even when the current graph
+# does not contain it.
+unused-allowed-license = "allow"
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -2,6 +2,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use async_channel::{Receiver, Sender};
+
 /// Install the app icon on the shared `NSApplication` so a bare `cargo run`
 /// (which has no `.app` bundle) still shows the Shelfmark logo in the Dock and
 /// app switcher. Must be called on the main thread.
@@ -41,6 +43,23 @@ static LINK_QUEUE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static UNSAVED: AtomicBool = AtomicBool::new(false);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// Woken whenever a platform queue receives an item, so the app handles Finder
+/// opens, links, and quit requests immediately instead of polling for them.
+static WAKE: OnceLock<Sender<()>> = OnceLock::new();
+
+/// Registers the app's wake receiver. Called once, when the window is created.
+pub fn wake_receiver() -> Receiver<()> {
+    let (sender, receiver) = async_channel::unbounded();
+    let _ = WAKE.set(sender);
+    receiver
+}
+
+fn wake() {
+    if let Some(sender) = WAKE.get() {
+        let _ = sender.try_send(());
+    }
+}
+
 fn open_queue() -> &'static Mutex<Vec<PathBuf>> {
     OPEN_QUEUE.get_or_init(|| Mutex::new(Vec::new()))
 }
@@ -60,6 +79,8 @@ pub fn enqueue_open_urls(urls: Vec<String>) {
             queue.push(path);
         }
     }
+    drop(queue);
+    wake();
 }
 
 pub fn enqueue_link(link: String) {
@@ -68,6 +89,7 @@ pub fn enqueue_link(link: String) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push(link);
+    wake();
 }
 
 pub fn drain_links() -> Vec<String> {
@@ -97,6 +119,7 @@ pub fn has_unsaved() -> bool {
 
 pub fn request_quit() {
     QUIT_REQUESTED.store(true, Ordering::Relaxed);
+    wake();
 }
 
 pub fn take_quit_request() -> bool {

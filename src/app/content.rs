@@ -3,7 +3,7 @@ use std::time::SystemTime;
 
 use super::*;
 use crate::platform;
-use crate::store::ViewMode;
+use crate::store::{LibraryLoad, ViewMode};
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Editor;
@@ -15,6 +15,75 @@ const ARTICLE_MAX_WIDTH: f32 = 900.0;
 const ARTICLE_PADDING: f32 = 80.0;
 
 impl Shelfmark {
+    /// Persistent banner shown while `library.json` is unreadable. It stays up
+    /// until the user restores the backup or explicitly starts fresh; the
+    /// unreadable file is never rewritten from this path.
+    pub(super) fn render_recovery_banner(&self, cx: &mut Context<Self>) -> AnyElement {
+        let LibraryLoad::Corrupt { path, error } = &self.store.library_load else {
+            return div().into_any_element();
+        };
+        let extra = crate::theme::extra(self.dark_mode);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(16.))
+            .py(px(8.))
+            .bg(extra.warning_container)
+            .border_b_1()
+            .border_color(extra.outline_variant)
+            .text_size(px(12.))
+            .text_color(extra.on_warning_container)
+            .child(
+                Icon::new(IconName::CircleAlert)
+                    .with_size(px(14.))
+                    .text_color(extra.error),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(div().font_semibold().child("The library could not be read"))
+                    .child(
+                        div()
+                            .truncate()
+                            .child(format!("{} · {error}", path.display())),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("recovery-restore")
+                    .label("Restore Backup")
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| this.restore_library_from_backup(cx))),
+            )
+            .child(
+                Button::new("recovery-start-fresh")
+                    .label("Start Fresh…")
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pending_start_fresh = true;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("recovery-open-folder")
+                    .label("Open Data Folder")
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| this.open_data_folder(cx))),
+            )
+            .into_any_element()
+    }
+
+    fn empty_state_focus_handle(&self, key: String, cx: &Context<Self>) -> FocusHandle {
+        self.empty_state_focus
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
     pub(super) fn render_external_banner(&self, cx: &mut Context<Self>) -> AnyElement {
         let extra = crate::theme::extra(self.dark_mode);
         let Some(doc) = self.active_doc() else {
@@ -78,6 +147,20 @@ impl Shelfmark {
                 .take(5)
                 .map(|file| file.path.clone())
                 .collect();
+            {
+                let recent_keys: std::collections::HashSet<String> = recent
+                    .iter()
+                    .map(|path| format!("recent-{}", path.display()))
+                    .collect();
+                self.empty_state_focus.borrow_mut().retain(|key, _| {
+                    matches!(key.as_str(), "empty-open" | "empty-switcher")
+                        || recent_keys.contains(key)
+                });
+            }
+            let open_focus = self.empty_state_focus_handle("empty-open".to_string(), cx);
+            let switcher_focus = self.empty_state_focus_handle("empty-switcher".to_string(), cx);
+            let open_ring = theme.ring;
+            let switcher_ring = theme.ring;
             return div()
                 .size_full()
                 .flex()
@@ -110,10 +193,25 @@ impl Shelfmark {
                                 .mt(px(12.))
                                 .rounded(px(4.))
                                 .cursor_pointer()
+                                .track_focus(&open_focus)
+                                .tab_index(0)
+                                .role(Role::Button)
+                                .aria_label("Open Markdown…")
+                                .border_1()
+                                .border_color(hsla(0., 0., 0., 0.))
+                                .focus_visible(move |style| style.border_color(open_ring))
                                 .hover(|style| style.bg(extra.surface_container))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.action_open(&OpenFile, window, cx)
                                 }))
+                                .on_key_down(cx.listener(
+                                    |this, event: &KeyDownEvent, window, cx| {
+                                        if is_activation_key(event) {
+                                            this.action_open(&OpenFile, window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
                                 .child(
                                     Icon::new(IconName::FolderOpen)
                                         .with_size(px(16.))
@@ -128,7 +226,7 @@ impl Shelfmark {
                                         .border_1()
                                         .border_color(extra.outline_variant)
                                         .font_family(cx.theme().mono_font_family.clone())
-                                        .text_size(px(10.5))
+                                        .text_size(crate::theme::chrome_text(10.5))
                                         .text_color(extra.on_surface_variant)
                                         .child("⌘O"),
                                 ),
@@ -143,10 +241,25 @@ impl Shelfmark {
                                 .px(px(8.))
                                 .rounded(px(4.))
                                 .cursor_pointer()
+                                .track_focus(&switcher_focus)
+                                .tab_index(0)
+                                .role(Role::Button)
+                                .aria_label("Quick Switcher")
+                                .border_1()
+                                .border_color(hsla(0., 0., 0., 0.))
+                                .focus_visible(move |style| style.border_color(switcher_ring))
                                 .hover(|style| style.bg(extra.surface_container))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.action_switcher(&ShowSwitcher, window, cx)
                                 }))
+                                .on_key_down(cx.listener(
+                                    |this, event: &KeyDownEvent, window, cx| {
+                                        if is_activation_key(event) {
+                                            this.action_switcher(&ShowSwitcher, window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
                                 .child(
                                     Icon::new(IconName::Search)
                                         .with_size(px(16.))
@@ -161,9 +274,9 @@ impl Shelfmark {
                                         .border_1()
                                         .border_color(extra.outline_variant)
                                         .font_family(cx.theme().mono_font_family.clone())
-                                        .text_size(px(10.5))
+                                        .text_size(crate::theme::chrome_text(10.5))
                                         .text_color(extra.on_surface_variant)
-                                        .child("⌘P"),
+                                        .child("⌘K"),
                                 ),
                         )
                         .when(!recent.is_empty(), |this| {
@@ -177,7 +290,7 @@ impl Shelfmark {
                                         div()
                                             .px(px(8.))
                                             .pb(px(4.))
-                                            .text_size(px(10.5))
+                                            .text_size(crate::theme::chrome_text(10.5))
                                             .font_semibold()
                                             .text_color(extra.on_surface_variant)
                                             .child("RECENT"),
@@ -195,7 +308,14 @@ impl Shelfmark {
                                             .unwrap_or("")
                                             .to_string();
                                         let tint = file_tint(&path, &extra);
-                                        let open_path = path.clone();
+                                        let click_path = path.clone();
+                                        let key_path = path.clone();
+                                        let focus = self.empty_state_focus_handle(
+                                            format!("recent-{}", path.display()),
+                                            cx,
+                                        );
+                                        let ring = theme.ring;
+                                        let aria_label = format!("Open {name}");
                                         div()
                                             .id(format!("recent-{}", path.display()))
                                             .flex()
@@ -207,10 +327,29 @@ impl Shelfmark {
                                             .cursor_pointer()
                                             .text_size(px(12.5))
                                             .text_color(theme.foreground)
+                                            .track_focus(&focus)
+                                            .tab_index(0)
+                                            .role(Role::Button)
+                                            .aria_label(aria_label)
+                                            .border_1()
+                                            .border_color(hsla(0., 0., 0., 0.))
+                                            .focus_visible(move |style| style.border_color(ring))
                                             .hover(|style| style.bg(extra.surface_container))
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_path(open_path.clone(), window, cx)
+                                                this.open_path(click_path.clone(), window, cx)
                                             }))
+                                            .on_key_down(cx.listener(
+                                                move |this, event: &KeyDownEvent, window, cx| {
+                                                    if is_activation_key(event) {
+                                                        this.open_path(
+                                                            key_path.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }
+                                                },
+                                            ))
                                             .child(
                                                 Icon::new(IconName::FileText)
                                                     .with_size(px(15.))
@@ -220,7 +359,7 @@ impl Shelfmark {
                                             .child(div().flex_1())
                                             .child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .text_size(crate::theme::chrome_text(11.))
                                                     .text_color(extra.on_surface_variant)
                                                     .truncate()
                                                     .child(parent),
@@ -232,7 +371,7 @@ impl Shelfmark {
                             div()
                                 .mt(px(10.))
                                 .px(px(8.))
-                                .text_size(px(11.5))
+                                .text_size(crate::theme::chrome_text(11.5))
                                 .text_color(extra.on_surface_variant)
                                 .child("Or drop a .md file anywhere in this window."),
                         ),
@@ -266,7 +405,7 @@ impl Shelfmark {
                 .child(
                     div()
                         .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(px(11.5))
+                        .text_size(crate::theme::chrome_text(11.5))
                         .text_color(extra.on_surface_variant)
                         .child(path),
                 )
@@ -290,8 +429,30 @@ impl Shelfmark {
                                 })),
                         )
                         .child(Button::new("close-missing").label("Close Tab").on_click(
-                            cx.listener(|this, _, _, cx| this.request_close(this.active, cx)),
+                            cx.listener(|this, _, window, cx| {
+                                this.request_close(this.active, window, cx)
+                            }),
                         )),
+                )
+                .into_any_element();
+        }
+
+        if doc.loading {
+            let title = doc.title.clone();
+            return div()
+                .id("loading-document")
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .bg(theme.tab_active)
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(extra.on_surface_variant)
+                        .child(format!("Loading {title}…")),
                 )
                 .into_any_element();
         }
@@ -363,23 +524,108 @@ impl Shelfmark {
                     .with_blockquote_style(blockquote)
                     .with_dark(self.dark_mode);
 
+                // The preview lives in an ordinary scrolling div, so
+                // `TextViewState::reveal_range` has no scroll container of its
+                // own to move; forward the revealed line's bounds to the
+                // article's scroll handle. Find and outline jumps rely on it.
+                let reveal_scroll = doc.preview_scroll.clone();
+
                 let preview_state = doc.preview_state.clone();
-                let preview = match doc.preview_state.as_ref() {
-                    // Reuse the parsed document owned by the tab; switching
-                    // tabs never rebuilds or re-parses the preview.
-                    Some(state) => TextView::new(state),
-                    None => TextView::markdown(
-                        format!("preview-{}", doc.path.display()),
-                        doc.preview.clone(),
-                    ),
+                let body: AnyElement = match doc.preview_state.as_ref() {
+                    // The active Preview tab owns the only parsed state; it is
+                    // dropped when the tab goes inactive or switches to Edit.
+                    Some(state) => {
+                        let action_bg = extra.surface_low;
+                        let action_fg = extra.on_surface_variant;
+                        let action_hover = theme.foreground;
+                        let action_mono = cx.theme().mono_font_family.clone();
+                        let action_border = extra.outline_variant;
+                        TextView::new(state)
+                            .on_reveal(move |line, _window, _cx| {
+                                let viewport = reveal_scroll.bounds();
+                                let mut offset = reveal_scroll.offset();
+                                if line.bottom() > viewport.bottom() {
+                                    offset.y -= line.bottom() - viewport.bottom();
+                                } else if line.top() < viewport.top() {
+                                    offset.y += viewport.top() - line.top();
+                                }
+                                reveal_scroll.set_offset(offset);
+                            })
+                            .style(text_style)
+                            .text_size(px(self.font_size))
+                            .line_height(relative(1.65))
+                            .w_full()
+                            .selectable(true)
+                            .code_block_actions(move |code_block, _, _cx| {
+                                let lang = code_block
+                                    .lang()
+                                    .map(|value| value.to_string())
+                                    .unwrap_or_else(|| "code".to_string());
+                                let span = code_block.span.map(|span| span.start).unwrap_or(0);
+                                let code = code_block.code().to_string();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(action_bg)
+                                    .border_1()
+                                    .border_color(action_border)
+                                    .text_size(px(11.))
+                                    .child(
+                                        div()
+                                            .font_family(action_mono.clone())
+                                            .text_color(action_fg)
+                                            .child(lang),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("copy-code", span))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .cursor_pointer()
+                                            .text_color(action_fg)
+                                            .hover(|style| style.text_color(action_hover))
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    code.clone(),
+                                                ));
+                                            })
+                                            .child(Icon::new(IconName::Copy).with_size(px(12.)))
+                                            .child("Copy"),
+                                    )
+                            })
+                            .on_link_click(|url, _event, _window, cx| {
+                                let value = url.to_string();
+                                let scheme = value
+                                    .split_once(':')
+                                    .map(|(scheme, _)| scheme)
+                                    .unwrap_or("");
+                                if matches!(scheme, "http" | "https" | "mailto") {
+                                    cx.open_url(&value);
+                                } else if !value.starts_with('#') {
+                                    platform::enqueue_link(value);
+                                }
+                            })
+                            .into_any_element()
+                    }
+                    None => {
+                        let message = if doc.preview_capped {
+                            "Preview is disabled for files larger than 10 MB."
+                        } else {
+                            "Rendering preview…"
+                        };
+                        div()
+                            .py(px(24.))
+                            .text_size(px(12.5))
+                            .text_color(extra.on_surface_variant)
+                            .child(message)
+                            .into_any_element()
+                    }
                 };
-
-                let action_bg = extra.surface_low;
-                let action_fg = extra.on_surface_variant;
-                let action_hover = theme.foreground;
-                let action_mono = cx.theme().mono_font_family.clone();
-                let action_border = extra.outline_variant;
-
                 let scroll = div()
                     .id(("preview-scroll", self.active))
                     .size_full()
@@ -399,72 +645,7 @@ impl Shelfmark {
                             .text_size(px(self.font_size))
                             .line_height(relative(1.65))
                             .child(self.render_article_header(doc, cx))
-                            .child(
-                                preview
-                                    .style(text_style)
-                                    .text_size(px(self.font_size))
-                                    .line_height(relative(1.65))
-                                    .w_full()
-                                    .selectable(true)
-                                    .code_block_actions(move |code_block, _, _cx| {
-                                        let lang = code_block
-                                            .lang()
-                                            .map(|value| value.to_string())
-                                            .unwrap_or_else(|| "code".to_string());
-                                        let span =
-                                            code_block.span.map(|span| span.start).unwrap_or(0);
-                                        let code = code_block.code().to_string();
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .px(px(6.))
-                                            .py(px(2.))
-                                            .rounded(px(4.))
-                                            .bg(action_bg)
-                                            .border_1()
-                                            .border_color(action_border)
-                                            .text_size(px(11.))
-                                            .child(
-                                                div()
-                                                    .font_family(action_mono.clone())
-                                                    .text_color(action_fg)
-                                                    .child(lang),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(("copy-code", span))
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.))
-                                                    .cursor_pointer()
-                                                    .text_color(action_fg)
-                                                    .hover(|style| style.text_color(action_hover))
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(code.clone()),
-                                                        );
-                                                    })
-                                                    .child(
-                                                        Icon::new(IconName::Copy)
-                                                            .with_size(px(12.)),
-                                                    )
-                                                    .child("Copy"),
-                                            )
-                                    })
-                                    .on_link_click(|url, _event, _window, cx| {
-                                        let value = url.to_string();
-                                        let scheme = value
-                                            .split_once(':')
-                                            .map(|(scheme, _)| scheme)
-                                            .unwrap_or("");
-                                        if matches!(scheme, "http" | "https" | "mailto") {
-                                            cx.open_url(&value);
-                                        } else if !value.starts_with('#') {
-                                            platform::enqueue_link(value);
-                                        }
-                                    }),
-                            ),
+                            .child(body),
                     );
 
                 match preview_state {
@@ -585,124 +766,13 @@ impl Shelfmark {
     }
 }
 
-/// Rewrites `)9`-style citation markers to Unicode superscripts for preview
-/// only. Fenced blocks and inline code spans are left untouched, and the
-/// document on disk is never modified.
-pub(super) fn preview_markdown_with_citations(raw: &str) -> SharedString {
-    let mut output = String::with_capacity(raw.len());
-    let mut fence: Option<u8> = None;
-
-    for line in raw.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        let fence_marker = if trimmed.starts_with("```") {
-            Some(b'`')
-        } else if trimmed.starts_with("~~~") {
-            Some(b'~')
-        } else {
-            None
-        };
-
-        if let Some(marker) = fence_marker {
-            if fence == Some(marker) {
-                fence = None;
-            } else if fence.is_none() {
-                fence = Some(marker);
-            }
-            output.push_str(line);
-            continue;
-        }
-
-        if fence.is_some() {
-            output.push_str(line);
-            continue;
-        }
-
-        output.push_str(&superscript_citations(line));
-    }
-
-    output.into()
-}
-
-fn superscript_citations(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    let mut output = String::with_capacity(line.len());
-    let mut code_ticks: Option<usize> = None;
-    let mut index = 0;
-
-    while index < chars.len() {
-        if chars[index] == '`' {
-            let mut run = 1;
-            while index + run < chars.len() && chars[index + run] == '`' {
-                run += 1;
-            }
-            match code_ticks {
-                Some(ticks) if ticks == run => code_ticks = None,
-                None => code_ticks = Some(run),
-                _ => {}
-            }
-            output.extend(chars[index..index + run].iter());
-            index += run;
-            continue;
-        }
-
-        if code_ticks.is_none() && chars[index] == ')' && !(index > 0 && chars[index - 1] == '\\') {
-            let mut end = index + 1;
-            while end < chars.len() && chars[end].is_ascii_digit() {
-                end += 1;
-            }
-            let followed_by_boundary = end == chars.len()
-                || chars[end].is_whitespace()
-                || is_citation_boundary(chars[end]);
-            if end > index + 1 && followed_by_boundary {
-                for digit in &chars[index + 1..end] {
-                    output.push(superscript_digit(*digit));
-                }
-                index = end;
-                continue;
-            }
-        }
-
-        output.push(chars[index]);
-        index += 1;
-    }
-
-    output
-}
-
-fn superscript_digit(digit: char) -> char {
-    match digit {
-        '0' => '⁰',
-        '1' => '¹',
-        '2' => '²',
-        '3' => '³',
-        '4' => '⁴',
-        '5' => '⁵',
-        '6' => '⁶',
-        '7' => '⁷',
-        '8' => '⁸',
-        '9' => '⁹',
-        _ => digit,
-    }
-}
-
-fn is_citation_boundary(value: char) -> bool {
-    value.is_ascii_punctuation()
-        || matches!(
-            value,
-            '…' | '—'
-                | '–'
-                | '“'
-                | '”'
-                | '‘'
-                | '’'
-                | '。'
-                | '，'
-                | '、'
-                | '；'
-                | '：'
-                | '！'
-                | '？'
-        )
+/// Renders the document for preview exactly as written.
+///
+/// Kept as an entry point so the preview pipeline is unit-testable; the
+/// Markdown is passed through unchanged and the file on disk is never
+/// modified.
+pub(super) fn preview_markdown(raw: &str) -> SharedString {
+    raw.into()
 }
 
 fn relative_updated(modified: Option<SystemTime>) -> Option<String> {

@@ -4,10 +4,10 @@ use gpui_kit::component::{
     ActiveTheme, Icon, IconName, InteractiveElementExt, Selectable, Sizable, StyledExt,
 };
 use gpui_kit::prelude::FluentBuilder;
-use std::path::Path;
 
 use super::*;
 use crate::store::ViewMode;
+use crate::switcher::disambiguated_name;
 
 const HEADER_HEIGHT: f32 = 38.0;
 const HEADER_LEFT_COMPACT: f32 = 220.0;
@@ -35,8 +35,17 @@ impl Shelfmark {
         for (index, doc) in self.docs.iter().enumerate() {
             let active = index == self.active;
             let dirty = doc.is_dirty();
+            let loading = doc.loading;
+            let untitled = doc.untitled;
+            let pinned = doc.pinned;
             let tab_theme = theme;
             let tab_group = format!("doc-tab-{index}");
+            let label = self.tab_label(doc);
+            let drag_label = label.clone();
+            let drag_path = doc.path.clone();
+            let aria_label = tab_accessibility_label(&label, dirty);
+            let close_label = format!("Close {label}");
+            let focus_handle = doc.focus_handle.clone();
 
             tabs.push(
                 div()
@@ -47,9 +56,9 @@ impl Shelfmark {
                     .items_center()
                     .gap(px(6.))
                     .h_full()
-                    .px(px(12.))
+                    .px(px(if pinned { 8. } else { 12. }))
                     .flex_shrink_0()
-                    .max_w(px(300.))
+                    .max_w(px(if pinned { 170. } else { 300. }))
                     .border_r_1()
                     .border_color(tab_theme.border)
                     .shadow_none()
@@ -64,21 +73,61 @@ impl Shelfmark {
                         tab_theme.tab_foreground
                     })
                     .cursor_pointer()
+                    .track_focus(&focus_handle)
+                    .tab_index(0)
+                    .role(Role::Tab)
+                    .aria_selected(active)
+                    .aria_label(aria_label)
+                    .focus_visible(move |style| style.shadow(focus_ring_shadow(tab_theme.ring)))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        this.handle_tab_key(index, event, window, cx)
+                    }))
                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                         window.prevent_default();
                     })
                     .when(!active, |this| {
                         this.hover(|style| style.bg(tab_theme.list_hover))
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| this.activate(index, cx)))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.activate(index, window, cx)),
+                    )
                     .on_mouse_down(
                         MouseButton::Middle,
-                        cx.listener(move |this, _, _, cx| this.request_close(index, cx)),
+                        cx.listener(move |this, _, window, cx| {
+                            this.request_close(index, window, cx)
+                        }),
                     )
+                    .on_drag(
+                        DragTab { path: drag_path },
+                        move |_: &DragTab, offset, _, cx| {
+                            cx.new(|_| super::sidebar::DragPreview {
+                                name: drag_label.clone().into(),
+                                offset,
+                            })
+                        },
+                    )
+                    .on_drop(cx.listener(move |this, drag: &DragTab, _, cx| {
+                        this.reorder_tab(&drag.path, index, cx)
+                    }))
                     .context_menu(move |menu, _, _| {
-                        menu.menu("Close Other Tabs", Box::new(CloseOtherTabs { index }))
-                            .separator()
-                            .menu("Reveal in Finder", Box::new(RevealTab { index }))
+                        menu.menu(
+                            if pinned { "Unpin Tab" } else { "Pin Tab" },
+                            Box::new(TogglePinTab { index }),
+                        )
+                        .menu(
+                            "Close Other Tabs",
+                            Box::new(CloseOtherTabs { index: Some(index) }),
+                        )
+                        .menu(
+                            "Close Tabs to the Right",
+                            Box::new(CloseTabsToTheRight { index: Some(index) }),
+                        )
+                        .separator()
+                        .menu_with_disabled(
+                            "Reveal in Finder",
+                            Box::new(RevealTab { index }),
+                            untitled,
+                        )
                     })
                     .child(
                         Icon::new(IconName::FileText)
@@ -89,14 +138,29 @@ impl Shelfmark {
                                 extra.tab_icon
                             }),
                     )
+                    .when(pinned, |this| {
+                        this.child(
+                            Icon::new(IconName::StarFill)
+                                .with_size(px(10.))
+                                .text_color(tab_theme.muted_foreground),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(px(12.5))
                             .font_medium()
                             .truncate()
-                            .child(self.tab_label(&doc.path)),
+                            .child(self.tab_label(doc)),
                     )
-                    .when(dirty, |this| {
+                    .when(loading, |this| {
+                        this.child(
+                            div()
+                                .size(px(5.))
+                                .rounded_full()
+                                .bg(tab_theme.muted_foreground.opacity(0.5)),
+                        )
+                    })
+                    .when(dirty && !loading, |this| {
                         this.child(
                             div()
                                 .size(px(5.))
@@ -105,24 +169,22 @@ impl Shelfmark {
                         )
                     })
                     .child(
-                        div()
-                            .id(("close-tab", index))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(18.))
-                            .rounded(px(4.))
-                            .text_color(tab_theme.muted_foreground)
-                            .hover(|style| {
-                                style
-                                    .bg(tab_theme.background)
-                                    .text_color(tab_theme.foreground)
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.request_close(index, cx);
+                        icon_button(
+                            cx,
+                            ("close-tab", index),
+                            IconName::Close,
+                            "Close Tab",
+                            14.,
+                            18.,
+                            (tab_theme.muted_foreground, tab_theme.foreground),
+                        )
+                        .accessibility_label(close_label)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.request_close(index, window, cx);
                                 cx.stop_propagation();
-                            }))
-                            .child(Icon::new(IconName::Close).with_size(px(14.))),
+                            },
+                        )),
                     )
                     .into_any_element(),
             );
@@ -186,7 +248,7 @@ impl Shelfmark {
                     cx,
                     "search",
                     IconName::Search,
-                    "Quick Switcher (⌘P)",
+                    "Quick Switcher (⌘K)",
                     15.,
                     26.,
                     (extra.toolbar_icon, extra.toolbar_icon_hover),
@@ -204,44 +266,49 @@ impl Shelfmark {
             .gap(px(3.))
             .pl(px(8.))
             .pr(px(12.))
-            .when_some(self.active_doc().map(|doc| doc.mode), |this, mode| {
-                let (icon, label) = match mode {
-                    ViewMode::Preview => (IconName::Eye, "Switch to Edit (⌘E)"),
-                    ViewMode::Edit => (IconName::SquareTerminal, "Switch to Preview (⌘E)"),
-                };
-                this.child(
-                    icon_button(
-                        cx,
-                        "toggle-mode",
-                        icon,
-                        label,
-                        15.,
-                        26.,
-                        (extra.toolbar_icon, extra.toolbar_icon_hover),
-                    )
-                    .accessibility_label(label)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                        window.prevent_default();
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_mode(window, cx))),
-                )
-                .when(
-                    self.active_doc().map(|doc| doc.is_dirty()).unwrap_or(false),
-                    |this| {
-                        this.child(
-                            Button::new("save")
-                                .ghost()
-                                .small()
-                                .label("Save")
-                                .text_size(px(12.))
-                                .tooltip("Save (⌘S)")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.action_save(&SaveFile, window, cx)
-                                })),
+            .when_some(
+                self.active_doc()
+                    .filter(|doc| !doc.loading)
+                    .map(|doc| doc.mode),
+                |this, mode| {
+                    let (icon, label) = match mode {
+                        ViewMode::Preview => (IconName::Eye, "Switch to Edit (⌘E)"),
+                        ViewMode::Edit => (IconName::SquareTerminal, "Switch to Preview (⌘E)"),
+                    };
+                    this.child(
+                        icon_button(
+                            cx,
+                            "toggle-mode",
+                            icon,
+                            label,
+                            15.,
+                            26.,
+                            (extra.toolbar_icon, extra.toolbar_icon_hover),
                         )
-                    },
-                )
-            })
+                        .accessibility_label(label)
+                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                            window.prevent_default();
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_mode(window, cx))),
+                    )
+                    .when(
+                        self.active_doc().map(|doc| doc.is_dirty()).unwrap_or(false),
+                        |this| {
+                            this.child(
+                                Button::new("save")
+                                    .ghost()
+                                    .small()
+                                    .label("Save")
+                                    .text_size(px(12.))
+                                    .tooltip("Save (⌘S)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.action_save(&SaveFile, window, cx)
+                                    })),
+                            )
+                        },
+                    )
+                },
+            )
             .child(
                 icon_button(
                     cx,
@@ -299,6 +366,7 @@ impl Shelfmark {
             .child(
                 div()
                     .id("tabs-scroll")
+                    .role(Role::TabList)
                     .flex()
                     .flex_1()
                     .min_w_0()
@@ -306,12 +374,62 @@ impl Shelfmark {
                     .items_stretch()
                     .overflow_x_scroll()
                     .shadow_none()
-                    .children(tabs),
+                    .children(tabs)
+                    .child(
+                        div()
+                            .id("tab-strip-tail")
+                            .flex_1()
+                            .min_w(px(48.))
+                            .h_full()
+                            .on_drop(cx.listener(|this, drag: &DragTab, _, cx| {
+                                this.reorder_tab_to_end(&drag.path, cx)
+                            })),
+                    ),
             )
             .child(right_actions)
     }
 
-    fn tab_label(&self, path: &Path) -> String {
+    fn focus_tab(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(doc) = self.docs.get(index) {
+            doc.focus_handle.focus(window, cx);
+        }
+    }
+
+    fn handle_tab_key(
+        &mut self,
+        index: usize,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.docs.len() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "left" if index > 0 => self.focus_tab(index - 1, window, cx),
+            "right" if index + 1 < self.docs.len() => self.focus_tab(index + 1, window, cx),
+            "left" | "right" => return,
+            "enter" | "space" => {
+                // The close button owns its own activation; only activate the
+                // tab when the tab itself has focus.
+                let tab_owns_focus = window.focused(cx).as_ref()
+                    == self.docs.get(index).map(|doc| &doc.focus_handle);
+                if !tab_owns_focus {
+                    return;
+                }
+                self.activate(index, window, cx);
+            }
+            "delete" | "backspace" => self.request_close(index, window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn tab_label(&self, doc: &Document) -> String {
+        if doc.untitled {
+            return doc.title.to_string();
+        }
+        let path = &doc.path;
         let stem = path.file_stem().and_then(|value| value.to_str());
         let duplicates = stem
             .map(|stem| {

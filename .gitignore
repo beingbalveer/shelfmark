@@ -2,6 +2,7 @@
 target/
 dist/
 .env*
+!.env.example
 *.log
 .idea/
 .vscode/

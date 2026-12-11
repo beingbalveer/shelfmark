@@ -60,33 +60,20 @@ pub fn score(query: &str, candidate: &str) -> Option<i32> {
     Some(total)
 }
 
-/// Return candidate indices ordered by descending score.
+/// Best score `query` achieves against any of `candidates`.
 ///
-/// Ties are broken stably by the original index. An empty query returns every
-/// index in its original order.
-#[allow(dead_code)]
-pub fn rank(query: &str, candidates: &[String]) -> Vec<usize> {
-    if query.is_empty() {
-        return (0..candidates.len()).collect();
-    }
-
-    let mut scored: Vec<(usize, i32)> = candidates
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, candidate)| score(query, candidate).map(|s| (idx, s)))
-        .collect();
-
-    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    scored.into_iter().map(|(idx, _)| idx).collect()
+/// Returns `None` when no candidate matches. An empty query scores `Some(0)`
+/// because [`score`] treats every candidate as a match.
+pub fn best_score<'a>(query: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<i32> {
+    candidates
+        .into_iter()
+        .filter_map(|candidate| score(query, candidate))
+        .max()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn strings(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
-    }
 
     #[test]
     fn case_insensitive_subsequence_matches() {
@@ -126,21 +113,25 @@ mod tests {
     }
 
     #[test]
-    fn empty_query_keeps_original_order() {
-        let items = strings(&["zeta", "alpha", "beta"]);
-        assert_eq!(rank("", &items), vec![0, 1, 2]);
+    fn empty_query_scores_zero() {
+        assert_eq!(score("", "anything"), Some(0));
     }
 
     #[test]
-    fn ties_break_stably_by_index() {
-        let items = strings(&["abc", "abd", "abe"]);
-        assert_eq!(rank("ab", &items), vec![0, 1, 2]);
+    fn best_score_picks_the_highest_field() {
+        assert_eq!(
+            best_score("ab", ["xxab", "ab-test"]),
+            score("ab", "ab-test")
+        );
     }
 
     #[test]
-    fn rank_sorts_by_descending_score() {
-        let items = strings(&["xxab", "ab-test", "a-b"]);
-        let ranked = rank("ab", &items);
-        assert_eq!(ranked, vec![1, 2, 0]);
+    fn best_score_returns_none_without_a_match() {
+        assert_eq!(best_score("zz", ["alpha", "beta"]), None);
+    }
+
+    #[test]
+    fn best_score_empty_query_scores_zero() {
+        assert_eq!(best_score("", ["alpha"]), Some(0));
     }
 }

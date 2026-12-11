@@ -1,20 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::*;
-use crate::fuzzy;
+use crate::switcher::{self, SwitcherItem, disambiguated_name};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder;
-
-pub(super) struct SwitcherItem {
-    path: PathBuf,
-    title: SharedString,
-    detail: SharedString,
-    badges: Vec<SharedString>,
-    is_open: bool,
-}
 
 impl Shelfmark {
     pub(super) fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -35,7 +27,7 @@ impl Shelfmark {
     }
 
     pub(super) fn switcher_items(&self, cx: &App) -> Vec<SwitcherItem> {
-        let query = self.query.read(cx).value().to_lowercase();
+        let query = self.query.read(cx).value().to_string();
         let mut seen = HashSet::new();
         let mut items = Vec::new();
 
@@ -66,25 +58,28 @@ impl Shelfmark {
                 .and_then(|value| value.to_str())
                 .and_then(|stem| stem_counts.get(stem))
                 .is_some_and(|count| *count > 1);
-            let mut badges: Vec<SharedString> = Vec::new();
+            let mut badges: Vec<String> = Vec::new();
             if let Some(file) = files_by_path.get(path) {
                 badges.extend(
                     file.folders
                         .iter()
                         .filter_map(|id| folder_names.get(id))
-                        .map(|name| SharedString::from(*name)),
+                        .map(|name| name.to_string()),
                 );
             }
             SwitcherItem {
                 path: path.to_path_buf(),
-                title: disambiguated_name(path, title, duplicate).into(),
-                detail: path.display().to_string().into(),
+                title: disambiguated_name(path, title, duplicate),
+                detail: path.display().to_string(),
                 badges,
                 is_open,
             }
         };
 
         for doc in &self.docs {
+            if doc.untitled {
+                continue;
+            }
             seen.insert(doc.path.clone());
             items.push(make_item(&doc.path, &doc.title, true));
         }
@@ -96,38 +91,7 @@ impl Shelfmark {
             items.push(make_item(&file.path, &file.name, false));
         }
 
-        if query.is_empty() {
-            items.sort_by_cached_key(|item| (!item.is_open, item.title.to_lowercase()));
-        } else {
-            let mut scored: Vec<(i32, SwitcherItem)> = items
-                .into_iter()
-                .filter_map(|item| {
-                    let title_score = fuzzy::score(&query, &item.title).map(|score| score + 40);
-                    let path_score = fuzzy::score(&query, &item.detail);
-                    let badge_score = item
-                        .badges
-                        .iter()
-                        .filter_map(|badge| fuzzy::score(&query, badge))
-                        .max();
-                    let best = [title_score, path_score, badge_score]
-                        .into_iter()
-                        .flatten()
-                        .max()?;
-                    Some((best, item))
-                })
-                .collect();
-            scored.sort_by_cached_key(|(score, item)| {
-                (
-                    std::cmp::Reverse(*score),
-                    !item.is_open,
-                    item.title.to_lowercase(),
-                )
-            });
-            items = scored.into_iter().map(|(_, item)| item).collect();
-        }
-
-        items.truncate(20);
-        items
+        switcher::rank_items(&query, items)
     }
 
     pub(super) fn open_switcher_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -160,6 +124,9 @@ impl Shelfmark {
                     .px(px(8.))
                     .rounded(px(4.))
                     .cursor_pointer()
+                    .role(Role::ListItem)
+                    .aria_label(item.title.clone())
+                    .aria_selected(selected)
                     .bg(if selected {
                         theme.list_active
                     } else {
@@ -178,7 +145,7 @@ impl Shelfmark {
                     )
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(crate::theme::chrome_text(12.5))
                             .text_color(theme.foreground)
                             .truncate()
                             .child(item.title.clone()),
@@ -187,7 +154,7 @@ impl Shelfmark {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.5))
+                            .text_size(crate::theme::chrome_text(11.5))
                             .text_color(extra.on_surface_variant)
                             .truncate()
                             .child(item.detail.clone()),
@@ -205,7 +172,7 @@ impl Shelfmark {
                                         .py(px(1.))
                                         .rounded(px(3.))
                                         .bg(extra.tag_bg)
-                                        .text_size(px(10.5))
+                                        .text_size(crate::theme::chrome_text(10.5))
                                         .text_color(extra.tag_fg)
                                         .child(badge.clone())
                                 })),
@@ -220,7 +187,7 @@ impl Shelfmark {
                             .border_1()
                             .border_color(extra.outline_variant)
                             .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(10.5))
+                            .text_size(crate::theme::chrome_text(10.5))
                             .text_color(extra.on_surface_variant)
                             .child(if selected {
                                 "↵".to_string()
@@ -307,7 +274,7 @@ impl Shelfmark {
                             .border_t_1()
                             .border_color(extra.outline_variant.opacity(0.7))
                             .bg(extra.surface_low)
-                            .text_size(px(10.5))
+                            .text_size(crate::theme::chrome_text(10.5))
                             .text_color(extra.on_surface_variant)
                             .child("↑ / ↓ or ⌃N / ⌃P move  ·  ↵ open  ·  esc close"),
                     ),
@@ -432,6 +399,184 @@ impl Shelfmark {
             )
     }
 
+    pub(super) fn render_start_fresh_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().colors;
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.overlay)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.pending_start_fresh = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(460.))
+                    .p(px(20.))
+                    .rounded(px(6.))
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .child("Start a new library?"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme.muted_foreground)
+                            .child("Shelfmark could not read the library file. Starting fresh writes an empty library; the unreadable file is kept beside it so its contents can still be recovered by hand. Markdown files are not touched."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("start-fresh-cancel")
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_start_fresh = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("start-fresh-confirm")
+                                    .danger()
+                                    .label("Start Fresh")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_start_fresh(cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    pub(super) fn render_about_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().colors;
+        let extra = crate::theme::extra(self.dark_mode);
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.overlay)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.show_about = false;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(440.))
+                    .p(px(24.))
+                    .rounded(px(8.))
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .child(crate::logo::logo_img(56.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(22.))
+                                            .font_semibold()
+                                            .text_color(theme.foreground)
+                                            .child("Shelfmark"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(extra.on_surface_variant)
+                                            .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(extra.on_surface_variant)
+                            .child("A native macOS Markdown reader with a reference-only virtual library."),
+                    )
+                    .child(div().h(px(1.)).w_full().bg(extra.outline_variant))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .text_size(px(12.))
+                            .text_color(extra.on_surface_variant)
+                            .child("Copyright © 2026 Balveer Dhanoriya")
+                            .child("MIT License"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(18.))
+                            .child(
+                                div()
+                                    .id("about-repository")
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .text_color(theme.link)
+                                    .hover(|style| style.text_color(theme.link_hover))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.open_url(REPOSITORY_URL)
+                                    }))
+                                    .child("Repository"),
+                            )
+                            .child(
+                                div()
+                                    .id("about-issues")
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .text_color(theme.link)
+                                    .hover(|style| style.text_color(theme.link_hover))
+                                    .on_click(cx.listener(|_, _, _, cx| cx.open_url(ISSUES_URL)))
+                                    .child("Report an Issue"),
+                            ),
+                    )
+                    .child(
+                        div().flex().justify_end().child(
+                            Button::new("about-close")
+                                .primary()
+                                .label("Done")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_about = false;
+                                    this.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            )
+    }
+
     pub(super) fn render_quit_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().colors;
         let dirty = self.docs.iter().filter(|doc| doc.is_dirty()).count();
@@ -549,16 +694,16 @@ impl Shelfmark {
                                 Button::new("discard-close")
                                     .danger()
                                     .label("Discard")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_pending(false, cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_pending(false, window, cx);
                                     })),
                             )
                             .child(
                                 Button::new("save-close")
                                     .primary()
                                     .label("Save & Close")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_pending(true, cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_pending(true, window, cx);
                                     })),
                             ),
                     ),

@@ -22,7 +22,7 @@ GPUI Kit supplies the component library, text view, editor, and theme infrastruc
 
 ## Transitive dependencies
 
-Shelfmark pulls in additional Rust crates. Their exact versions and resolved dependency graph are recorded in `Cargo.lock`. Each crate carries its own license in its source distribution; `cargo metadata` reports the license expression for every resolved package.
+Shelfmark pulls in additional Rust crates. Every crate that ships in the macOS app is listed, with its license text, in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). That file is generated from `Cargo.lock` with `cargo-about` and checked in CI, and the same dependency graph is gated by `cargo-deny` using the policy in [deny.toml](deny.toml). `Cargo.lock` pins exact versions but does not itself contain license information.
 
 ## Apache License 2.0
 
