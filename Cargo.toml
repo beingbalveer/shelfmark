@@ -2,7 +2,7 @@
 name = "shelfmark"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.100"
 description = "A native macOS Markdown reader and reference-only virtual library built with Rust and GPUI."
 license = "MIT"
 repository = "https://github.com/beingbalveer/shelfmark"

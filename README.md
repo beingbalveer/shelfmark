@@ -90,7 +90,7 @@ cargo run
 
 See [docs/RELEASING.md](docs/RELEASING.md) for signing, notarizing, and publishing a release.
 
-Requirements: Rust 1.87+, Xcode command line tools, macOS 14+.
+Requirements: Rust 1.100+, Xcode command line tools, macOS 14+.
 
 The packaged app and DMG are written to `dist/`:
 
@@ -186,4 +186,4 @@ tools/                vector icon renderer
 
 Shelfmark is released under the [MIT License](LICENSE). That covers the application source together with the bundled assets in this repository, including the app icon and screenshots.
 
-GPUI and GPUI Kit remain Apache-2.0; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Transitive dependency licenses are recorded in `Cargo.lock`.
+GPUI and GPUI Kit remain Apache-2.0; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Every dependency that ships with the app is listed with its license text in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md), which is generated from `Cargo.lock` with `cargo-about`. CI keeps that file in sync and gates the dependency graph with `cargo-deny` using the policy in [deny.toml](deny.toml).
