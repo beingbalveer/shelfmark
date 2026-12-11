@@ -69,7 +69,10 @@ impl Shelfmark {
         let next = crate::store::clamp_font_size(self.font_size + delta);
         if (next - self.font_size).abs() < f32::EPSILON {
             let bound = if delta > 0.0 { "maximum" } else { "minimum" };
-            self.set_status(format!("Reading size {:.0} px ({bound})", self.font_size), cx);
+            self.set_status(
+                format!("Reading size {:.0} px ({bound})", self.font_size),
+                cx,
+            );
             cx.notify();
         } else {
             self.set_font_size(next, window, cx);

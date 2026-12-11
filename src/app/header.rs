@@ -179,10 +179,12 @@ impl Shelfmark {
                             (tab_theme.muted_foreground, tab_theme.foreground),
                         )
                         .accessibility_label(close_label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.request_close(index, window, cx);
-                            cx.stop_propagation();
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.request_close(index, window, cx);
+                                cx.stop_propagation();
+                            },
+                        )),
                     )
                     .into_any_element(),
             );

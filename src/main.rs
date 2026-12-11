@@ -19,8 +19,7 @@ use app::{
     MinimizeWindow, NewFile, NextResult, NextTab, OpenFile, OutlineActivate, OutlineNext,
     OutlinePrevious, PrevResult, PreviousTab, PrintDocument, QuitApp, ReopenClosedTab,
     ResetFontSize, SaveAs, SaveFile, Shelfmark, ShowFind, ShowOutline, ShowSettings, ShowSwitcher,
-    SwitchToTab,
-    ToggleMode, ToggleSidebar, ToggleTheme,
+    SwitchToTab, ToggleMode, ToggleSidebar, ToggleTheme,
 };
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;

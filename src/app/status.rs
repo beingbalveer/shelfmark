@@ -136,11 +136,16 @@ impl Shelfmark {
                                         .with_size(px(13.))
                                         .text_color(extra.on_surface_variant),
                                 )
-                                .child(div().text_size(crate::theme::chrome_text(11.5)).truncate().child(format!(
-                                    "Importing {}… {} files found",
-                                    job.label,
-                                    format_count(job.progress)
-                                )))
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::chrome_text(11.5))
+                                        .truncate()
+                                        .child(format!(
+                                            "Importing {}… {} files found",
+                                            job.label,
+                                            format_count(job.progress)
+                                        )),
+                                )
                                 .child(
                                     div()
                                         .id("cancel-import")

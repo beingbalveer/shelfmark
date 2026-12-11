@@ -628,7 +628,9 @@ impl Shelfmark {
                 cx.background_executor().timer(WATCH_DEBOUNCE).await;
                 while watch_receiver.try_recv().is_ok() {}
                 if this
-                    .update_in(cx, |this, window, cx| this.refresh_from_disk(Some(window), cx))
+                    .update_in(cx, |this, window, cx| {
+                        this.refresh_from_disk(Some(window), cx)
+                    })
                     .is_err()
                 {
                     break;
@@ -1017,9 +1019,7 @@ impl Shelfmark {
         if index == self.active {
             if oversized {
                 self.set_status(
-                    format!(
-                        "{title} is larger than 10 MB — opened in Edit mode; preview disabled"
-                    ),
+                    format!("{title} is larger than 10 MB — opened in Edit mode; preview disabled"),
                     cx,
                 );
             }
@@ -1502,7 +1502,10 @@ impl Shelfmark {
         // Never write a placeholder before its file has been read.
         if doc.loading {
             let title = doc.title.clone();
-            self.set_status(format!("{title} is still loading — nothing to save yet"), cx);
+            self.set_status(
+                format!("{title} is still loading — nothing to save yet"),
+                cx,
+            );
             cx.notify();
             return true;
         }
@@ -1663,7 +1666,10 @@ impl Shelfmark {
                 *other_index != index && !doc.untitled && doc.path == target
             })
         {
-            self.set_status_error(format!("{} is already open in another tab", other.1.title), cx);
+            self.set_status_error(
+                format!("{} is already open in another tab", other.1.title),
+                cx,
+            );
             cx.notify();
             return false;
         }
@@ -1824,11 +1830,7 @@ impl Shelfmark {
         self.ensure_fallback(cx);
     }
 
-    fn refresh_documents_from_disk(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
+    fn refresh_documents_from_disk(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let mut changed = false;
         for index in 0..self.docs.len() {
             if self.docs[index].loading {
@@ -2136,7 +2138,8 @@ impl Shelfmark {
                 .any(|folder| folder.id == *id)
         });
         let stats = self.store.library.import_files(&outcome.files, target);
-        self.store.save_library();
+        let save_result = self.store.save_library();
+        self.report_save(save_result, "library", cx);
         if let Some(folder) = target {
             self.expanded_folders.insert(folder);
         }
@@ -3088,7 +3091,10 @@ impl Shelfmark {
     fn action_open_logs(&mut self, _: &OpenLogs, _: &mut Window, cx: &mut Context<Self>) {
         let dir = crate::logging::log_dir();
         if !dir.is_dir() {
-            self.set_status_error(format!("Logs are not available yet ({})", dir.display()), cx);
+            self.set_status_error(
+                format!("Logs are not available yet ({})", dir.display()),
+                cx,
+            );
             cx.notify();
             return;
         }

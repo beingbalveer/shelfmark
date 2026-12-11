@@ -97,7 +97,7 @@ fn relocating_a_missing_file_keeps_id_and_folders_across_reload() {
     let mut store = Store::at(data.clone());
     let folder = store.library.create_folder(None);
     store.library.add_file_to_folder(&old, folder);
-    store.save_library();
+    store.save_library().unwrap();
     let id = store.library.files[0].id;
     // Callers pass the library path (already canonical); the original file is
     // gone by the time relocation runs, so it can no longer be canonicalized.
@@ -106,7 +106,7 @@ fn relocating_a_missing_file_keeps_id_and_folders_across_reload() {
     let new = docs.join("new.md");
     fs::rename(&old, &new).unwrap();
     assert_eq!(store.library.relocate_file(&old_path, &new), id);
-    store.save_library();
+    store.save_library().unwrap();
 
     let reloaded = Store::at(data);
     assert_eq!(reloaded.library.files.len(), 1);

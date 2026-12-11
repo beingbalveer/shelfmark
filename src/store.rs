@@ -380,10 +380,7 @@ impl Store {
                 (library, LibraryLoad::Missing)
             }
             FileLoad::Corrupt { path, error } => {
-                logging::error(format!(
-                    "store: could not read {}: {error}",
-                    path.display()
-                ));
+                logging::error(format!("store: could not read {}: {error}", path.display()));
                 (Library::default(), LibraryLoad::Corrupt { path, error })
             }
         };
