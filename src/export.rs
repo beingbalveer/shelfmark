@@ -211,8 +211,13 @@ fn render_table(table: &markdown::mdast::Table, out: &mut String) {
                 Some(AlignKind::Center) => " align=\"center\"",
                 Some(AlignKind::None) | None => "",
             };
-            let _ = write!(out, "<{cell_tag}{alignment}>");
+            let _ = write!(out, "<{cell_tag} nowrap=\"nowrap\"{alignment}>");
+            // AppKit sizes table columns from their content, and a bare
+            // header can end up a hair too narrow and wrap mid-word. Pad
+            // with non-breaking spaces so the column never crams.
+            out.push_str("&nbsp;");
             render_inlines(&cell.children, out);
+            out.push_str("&nbsp;");
             let _ = write!(out, "</{cell_tag}>");
         }
         out.push_str("</tr>\n");
@@ -334,11 +339,11 @@ mod tests {
         let html = render_html("| Name | Value |\n| --- | ---: |\n| one | 1 |\n| two | 2 |");
 
         assert!(html.contains("<table border=\"1\""));
-        assert!(html.contains("<th>Name</th>"));
-        assert!(html.contains("<th align=\"right\">Value</th>"));
-        assert!(html.contains("<td>one</td>"));
-        assert!(html.contains("<td align=\"right\">1</td>"));
-        assert!(html.contains("<td>two</td>"));
+        assert!(html.contains("<th nowrap=\"nowrap\">&nbsp;Name&nbsp;</th>"));
+        assert!(html.contains("<th nowrap=\"nowrap\" align=\"right\">&nbsp;Value&nbsp;</th>"));
+        assert!(html.contains("<td nowrap=\"nowrap\">&nbsp;one&nbsp;</td>"));
+        assert!(html.contains("<td nowrap=\"nowrap\" align=\"right\">&nbsp;1&nbsp;</td>"));
+        assert!(html.contains("<td nowrap=\"nowrap\">&nbsp;two&nbsp;</td>"));
     }
 
     #[test]

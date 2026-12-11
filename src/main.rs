@@ -20,19 +20,6 @@ fn main() {
     let app = application().with_assets(assets::Assets);
     app.on_open_urls(platform::enqueue_open_urls);
     app.run(|cx| {
-        // TEMPORARY local verification hook: render a Markdown fixture to PDF
-        // and exit before any window opens. Removed before delivery.
-        if let (Ok(source), Ok(destination)) = (
-            std::env::var("SHELFMARK_EXPORT_PROBE"),
-            std::env::var("SHELFMARK_EXPORT_PROBE_OUT"),
-        ) {
-            let markdown = std::fs::read_to_string(source).expect("probe source");
-            let html = export::render_html(&markdown);
-            let result = print::export_pdf(&html, std::path::Path::new(&destination));
-            eprintln!("probe result: {result:?}");
-            std::process::exit(if result.is_ok() { 0 } else { 1 });
-        }
-
         // A bare `cargo run` has no bundle, so install the Dock icon at
         // runtime before the window appears. `app.run` executes on the main
         // thread, which AppKit requires for this call.
