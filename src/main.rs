@@ -1,5 +1,6 @@
 mod app;
 mod fuzzy;
+mod logging;
 mod logo;
 mod menu;
 mod platform;
@@ -15,6 +16,8 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 fn main() {
+    // Install the panic hook and open the log before anything can fail.
+    logging::init();
     let app = application().with_assets(assets::Assets);
     app.on_open_urls(platform::enqueue_open_urls);
     app.run(|cx| {
@@ -107,7 +110,7 @@ fn main() {
                     width: bounds.size.width.into(),
                     height: bounds.size.height.into(),
                 });
-                store.save_session();
+                let _ = store.save_session();
 
                 if platform::has_unsaved() {
                     platform::request_quit();

@@ -1,11 +1,19 @@
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+
+use crate::logging;
 
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 240.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 220.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 420.0;
+
+/// Deepest folder chain allowed after normalization. Roots are depth 1, so a
+/// chain of 32 folders is kept and the 33rd is moved back to the root level.
+pub const MAX_FOLDER_DEPTH: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
@@ -95,6 +103,24 @@ pub struct Library {
     pub files: Vec<LibraryFile>,
 }
 
+/// Repairs applied by [`Library::normalize_paths`] to a library that a hand
+/// edit, a partial write, or a bug left inconsistent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NormalizeReport {
+    /// Folders whose parent id did not exist.
+    pub orphans: usize,
+    /// Folders detached because their ancestor chain repeated.
+    pub cycles: usize,
+    /// Folders detached because they nested deeper than [`MAX_FOLDER_DEPTH`].
+    pub too_deep: usize,
+}
+
+impl NormalizeReport {
+    pub fn is_clean(self) -> bool {
+        self.orphans == 0 && self.cycles == 0 && self.too_deep == 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct WindowRect {
     pub x: f32,
@@ -124,23 +150,25 @@ impl Store {
     }
 
     pub(crate) fn at(dir: PathBuf) -> Self {
-        let _ = fs::create_dir_all(&dir);
+        if let Err(error) = fs::create_dir_all(&dir) {
+            logging::error(format!(
+                "store: could not create data directory {}: {error}",
+                dir.display()
+            ));
+        }
 
-        let mut library: Library = fs::read(dir.join("library.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
-        library.normalize_paths();
+        let mut library: Library = load_json(&dir.join("library.json"));
+        let report = library.normalize_paths();
+        if !report.is_clean() {
+            logging::warn(format!(
+                "store: repaired library.json on load ({} orphaned, {} cyclic, {} too deep)",
+                report.orphans, report.cycles, report.too_deep
+            ));
+        }
 
-        let session = fs::read(dir.join("session.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
+        let session: Session = load_json(&dir.join("session.json"));
 
-        let mut settings: Settings = fs::read(dir.join("settings.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
+        let mut settings: Settings = load_json(&dir.join("settings.json"));
         settings.sidebar_width = clamp_sidebar_width(settings.sidebar_width);
 
         Self {
@@ -151,30 +179,59 @@ impl Store {
         }
     }
 
-    pub fn save_library(&self) {
-        if let Ok(data) = serde_json::to_vec_pretty(&self.library) {
-            atomic_write(&self.dir.join("library.json"), &data);
-        }
+    pub fn save_library(&self) -> io::Result<()> {
+        self.save_json("library.json", &self.library)
     }
 
-    pub fn save_session(&self) {
-        if let Ok(data) = serde_json::to_vec_pretty(&self.session) {
-            atomic_write(&self.dir.join("session.json"), &data);
-        }
+    pub fn save_session(&self) -> io::Result<()> {
+        self.save_json("session.json", &self.session)
     }
 
-    pub fn save_settings(&self) {
-        if let Ok(data) = serde_json::to_vec_pretty(&self.settings) {
-            atomic_write(&self.dir.join("settings.json"), &data);
+    pub fn save_settings(&self) -> io::Result<()> {
+        self.save_json("settings.json", &self.settings)
+    }
+
+    fn save_json<T: Serialize>(&self, name: &str, value: &T) -> io::Result<()> {
+        let data = serde_json::to_vec_pretty(value)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let path = self.dir.join(name);
+        atomic_write(&path, &data).inspect_err(|error| {
+            logging::error(format!("store: could not save {}: {error}", path.display()));
+        })
+    }
+}
+
+/// Read and parse one store file, falling back to defaults when it is missing
+/// or unreadable. Failures are logged; a missing file is the normal first-run
+/// case and stays silent.
+fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
+    match fs::read(path) {
+        Ok(data) => match serde_json::from_slice(&data) {
+            Ok(value) => value,
+            Err(error) => {
+                logging::error(format!(
+                    "store: could not parse {}: {error}; using defaults",
+                    path.display()
+                ));
+                T::default()
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => T::default(),
+        Err(error) => {
+            logging::error(format!(
+                "store: could not read {}: {error}; using defaults",
+                path.display()
+            ));
+            T::default()
         }
     }
 }
 
-fn atomic_write(path: &Path, data: &[u8]) {
+fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent)?;
     }
 
     let name = path
@@ -183,10 +240,11 @@ fn atomic_write(path: &Path, data: &[u8]) {
         .unwrap_or_else(|| "data.json".to_string());
     let temp = path.with_file_name(format!("{name}.tmp-{}", std::process::id()));
 
-    if fs::write(&temp, data).is_ok() && fs::rename(&temp, path).is_ok() {
-        return;
+    let result = fs::write(&temp, data).and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    let _ = fs::remove_file(&temp);
+    result
 }
 
 pub fn data_dir() -> PathBuf {
@@ -201,7 +259,8 @@ pub fn canonical_path(path: &Path) -> PathBuf {
 }
 
 impl Library {
-    pub(crate) fn normalize_paths(&mut self) {
+    pub(crate) fn normalize_paths(&mut self) -> NormalizeReport {
+        let mut report = NormalizeReport::default();
         let mut files: Vec<LibraryFile> = Vec::with_capacity(self.files.len());
         let mut index: HashMap<PathBuf, usize> = HashMap::new();
         for mut file in self.files.drain(..) {
@@ -221,12 +280,54 @@ impl Library {
         }
         self.files = files;
 
-        let folder_ids: Vec<u64> = self.folders.iter().map(|folder| folder.id).collect();
+        let folder_ids: HashSet<u64> = self.folders.iter().map(|folder| folder.id).collect();
         for folder in &mut self.folders {
             if let Some(parent) = folder.parent
                 && !folder_ids.contains(&parent)
             {
                 folder.parent = None;
+                report.orphans += 1;
+            }
+        }
+
+        // A hand-edited library can contain a parent cycle (A -> B -> A) or a
+        // chain deep enough to overflow a recursive walk. Walk every ancestor
+        // chain once; detach the repeated node (a cycle member) or the folder
+        // past the depth cap. Detaching updates the parent map immediately so
+        // later folders see the repaired tree.
+        let mut parents: HashMap<u64, Option<u64>> = self
+            .folders
+            .iter()
+            .map(|folder| (folder.id, folder.parent))
+            .collect();
+        let ids: Vec<u64> = self.folders.iter().map(|folder| folder.id).collect();
+        for folder_id in ids {
+            let mut seen = HashSet::new();
+            let mut cursor = Some(folder_id);
+            let mut depth = 0usize;
+            let mut repair: Option<(u64, bool)> = None;
+            while let Some(id) = cursor {
+                if !seen.insert(id) {
+                    repair = Some((id, true));
+                    break;
+                }
+                depth += 1;
+                cursor = parents.get(&id).copied().flatten();
+            }
+            if repair.is_none() && depth > MAX_FOLDER_DEPTH {
+                repair = Some((folder_id, false));
+            }
+            let Some((detach, cycle)) = repair else {
+                continue;
+            };
+            parents.insert(detach, None);
+            if let Some(folder) = self.folders.iter_mut().find(|folder| folder.id == detach) {
+                folder.parent = None;
+            }
+            if cycle {
+                report.cycles += 1;
+            } else {
+                report.too_deep += 1;
             }
         }
 
@@ -238,6 +339,7 @@ impl Library {
             .max()
             .unwrap_or(0);
         self.next_id = self.next_id.max(max_file).max(max_folder);
+        report
     }
 
     pub fn file_by_path(&self, path: &Path) -> Option<&LibraryFile> {
@@ -347,16 +449,22 @@ impl Library {
     }
 
     pub fn delete_folder(&mut self, id: u64) {
-        let mut remove = vec![id];
+        // The visited set makes a parent cycle terminate even if a caller
+        // mutated the library after normalization.
+        let mut remove: Vec<u64> = vec![id];
+        let mut visited: HashSet<u64> = HashSet::new();
         let mut index = 0;
         while index < remove.len() {
             let parent = remove[index];
+            index += 1;
+            if !visited.insert(parent) {
+                continue;
+            }
             for folder in &self.folders {
-                if folder.parent == Some(parent) {
+                if folder.parent == Some(parent) && !visited.contains(&folder.id) {
                     remove.push(folder.id);
                 }
             }
-            index += 1;
         }
 
         self.folders.retain(|folder| !remove.contains(&folder.id));
@@ -540,9 +648,195 @@ mod tests {
             ..Default::default()
         };
 
-        library.normalize_paths();
+        let report = library.normalize_paths();
 
         assert_eq!(library.folders[0].parent, None);
+        assert_eq!(report.orphans, 1);
+        assert_eq!(report.cycles, 0);
+    }
+
+    /// Walks every ancestor chain and panics if any repeats or exceeds the cap.
+    fn assert_acyclic(library: &Library) {
+        for folder in &library.folders {
+            let mut seen = HashSet::new();
+            let mut cursor = Some(folder.id);
+            let mut depth = 0;
+            while let Some(id) = cursor {
+                assert!(seen.insert(id), "folder {id} is part of a cycle");
+                depth += 1;
+                assert!(
+                    depth <= MAX_FOLDER_DEPTH,
+                    "folder {id} sits deeper than the cap"
+                );
+                cursor = library
+                    .folders
+                    .iter()
+                    .find(|candidate| candidate.id == id)
+                    .and_then(|candidate| candidate.parent);
+            }
+        }
+    }
+
+    #[test]
+    fn folder_parent_cycles_are_repaired_to_the_root() {
+        let mut library = Library {
+            folders: vec![
+                Folder {
+                    id: 1,
+                    name: "A".into(),
+                    parent: Some(2),
+                },
+                Folder {
+                    id: 2,
+                    name: "B".into(),
+                    parent: Some(1),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let report = library.normalize_paths();
+
+        assert_eq!(report.cycles, 1);
+        assert_eq!(report.too_deep, 0);
+        assert_eq!(library.folders.len(), 2);
+        assert_eq!(library.root_folders().len(), 1);
+        assert_acyclic(&library);
+    }
+
+    #[test]
+    fn a_folder_that_is_its_own_parent_is_repaired() {
+        let mut library = Library {
+            folders: vec![Folder {
+                id: 3,
+                name: "Loop".into(),
+                parent: Some(3),
+            }],
+            ..Default::default()
+        };
+
+        let report = library.normalize_paths();
+
+        assert_eq!(report.cycles, 1);
+        assert_eq!(library.folders[0].parent, None);
+        assert_acyclic(&library);
+    }
+
+    #[test]
+    fn folders_attached_to_a_cycle_are_not_mistaken_for_members() {
+        let mut library = Library {
+            folders: vec![
+                Folder {
+                    id: 1,
+                    name: "Child".into(),
+                    parent: Some(2),
+                },
+                Folder {
+                    id: 2,
+                    name: "A".into(),
+                    parent: Some(3),
+                },
+                Folder {
+                    id: 3,
+                    name: "B".into(),
+                    parent: Some(2),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let report = library.normalize_paths();
+
+        assert_eq!(report.cycles, 1);
+        assert_eq!(library.root_folders().len(), 1);
+        assert_acyclic(&library);
+    }
+
+    #[test]
+    fn overly_deep_folder_chains_are_flattened() {
+        let mut library = Library::default();
+        let mut parent = None;
+        for _ in 0..40 {
+            parent = Some(library.create_folder(parent));
+        }
+
+        let report = library.normalize_paths();
+
+        assert_eq!(library.folders.len(), 40);
+        assert_eq!(report.too_deep, 1);
+        assert_eq!(report.cycles, 0);
+        assert_acyclic(&library);
+    }
+
+    #[test]
+    fn deleting_a_cyclic_folder_terminates() {
+        let mut library = Library {
+            folders: vec![
+                Folder {
+                    id: 1,
+                    name: "A".into(),
+                    parent: Some(2),
+                },
+                Folder {
+                    id: 2,
+                    name: "B".into(),
+                    parent: Some(1),
+                },
+            ],
+            ..Default::default()
+        };
+
+        library.delete_folder(1);
+
+        assert!(library.folders.is_empty());
+    }
+
+    #[test]
+    fn a_cyclic_library_repairs_when_loaded() {
+        let dir = std::env::temp_dir().join(format!("shelfmark-cycle-load-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let library = Library {
+            next_id: 2,
+            folders: vec![
+                Folder {
+                    id: 1,
+                    name: "A".into(),
+                    parent: Some(2),
+                },
+                Folder {
+                    id: 2,
+                    name: "B".into(),
+                    parent: Some(1),
+                },
+            ],
+            files: Vec::new(),
+        };
+        fs::write(
+            dir.join("library.json"),
+            serde_json::to_vec(&library).unwrap(),
+        )
+        .unwrap();
+
+        let store = Store::at(dir.clone());
+
+        assert_eq!(store.library.folders.len(), 2);
+        assert_eq!(store.library.root_folders().len(), 1);
+        assert_acyclic(&store.library);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_failures_are_propagated() {
+        let (first, _) = temp_paths();
+        let blocker = first.parent().unwrap().join("blocked-by-a-file");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let store = Store::at(blocker.join("store"));
+
+        assert!(store.save_library().is_err());
+        assert!(store.save_session().is_err());
+        assert!(store.save_settings().is_err());
     }
 
     #[test]
@@ -743,9 +1037,9 @@ mod tests {
         store.settings.theme = ThemePreference::Dark;
         let next_id = store.library.next_id;
 
-        store.save_library();
-        store.save_session();
-        store.save_settings();
+        store.save_library().unwrap();
+        store.save_session().unwrap();
+        store.save_settings().unwrap();
 
         for name in ["library.json", "session.json", "settings.json"] {
             assert!(dir.join(name).exists());

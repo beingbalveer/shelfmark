@@ -1,7 +1,7 @@
 use crate::app::{
-    CloseTab, HideApp, HideOthers, MenuEdit, MinimizeWindow, NextTab, OpenFile, PreviousTab,
-    QuitApp, SaveFile, ShowAll, ShowSettings, ShowSwitcher, SwitchToTab, ToggleMode, ToggleSidebar,
-    ToggleTheme, ZoomWindow,
+    CloseTab, HideApp, HideOthers, MenuEdit, MinimizeWindow, NextTab, OpenFile, OpenLogs,
+    PreviousTab, QuitApp, SaveFile, ShowAll, ShowSettings, ShowSwitcher, SwitchToTab, ToggleMode,
+    ToggleSidebar, ToggleTheme, ZoomWindow,
 };
 use gpui_kit::*;
 
@@ -53,6 +53,7 @@ pub fn install(cx: &mut App) {
             MenuItem::action("Minimize", MinimizeWindow),
             MenuItem::action("Zoom", ZoomWindow),
         ]),
+        Menu::new("Help").items(vec![MenuItem::action("Open Logs", OpenLogs)]),
     ];
 
     cx.set_menus(menus);

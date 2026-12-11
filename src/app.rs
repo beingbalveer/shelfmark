@@ -20,8 +20,8 @@ mod status;
 
 use crate::platform;
 use crate::store::{
-    Library, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, Store, ThemePreference, ViewMode,
-    WindowRect, canonical_path, sidebar_max_width,
+    Library, MAX_FOLDER_DEPTH, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, Store, ThemePreference,
+    ViewMode, WindowRect, canonical_path, sidebar_max_width,
 };
 use crate::theme::ExtraColors;
 
@@ -86,6 +86,7 @@ actions!(
         PrevResult,
         CopyPreviewSelection,
         SelectAllPreview,
+        OpenLogs,
         QuitApp
     ]
 );
@@ -298,7 +299,9 @@ impl Shelfmark {
                 ticks = ticks.wrapping_add(1);
                 if this
                     .update_in(cx, |this, window, cx| {
-                        this.flush_session_if_due();
+                        if this.flush_session_if_due() {
+                            cx.notify();
+                        }
                         this.poll_sources(window, cx);
                         if check_disk {
                             this.poll_disk_changes(window, cx);
@@ -324,6 +327,27 @@ impl Shelfmark {
         self.status = Some(status.into());
         self.status_since = Some(Instant::now());
         self.status_is_error = true;
+    }
+
+    /// Persist the library, surfacing a failure in the status bar. The store
+    /// also writes the failure to the log file.
+    fn persist_library(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.store.save_library() {
+            self.report_save_failure("library", &error);
+            cx.notify();
+        }
+    }
+
+    /// Persist the settings, surfacing a failure in the status bar.
+    fn persist_settings(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.store.save_settings() {
+            self.report_save_failure("settings", &error);
+            cx.notify();
+        }
+    }
+
+    fn report_save_failure(&mut self, subject: &str, error: &std::io::Error) {
+        self.set_status_error(format!("Could not save {subject}: {error}"));
     }
 
     // MARK: - Session & documents
@@ -400,23 +424,30 @@ impl Shelfmark {
         self.session_save_due = Some(Instant::now() + SESSION_SAVE_DELAY);
     }
 
-    pub(crate) fn flush_session(&mut self) {
+    pub(crate) fn flush_session(&mut self) -> bool {
         if !self.session_dirty {
-            return;
+            return false;
         }
-        self.store.save_session();
+        let failed = if let Err(error) = self.store.save_session() {
+            self.report_save_failure("session", &error);
+            true
+        } else {
+            false
+        };
         self.session_dirty = false;
         self.session_save_due = None;
+        failed
     }
 
-    fn flush_session_if_due(&mut self) {
+    fn flush_session_if_due(&mut self) -> bool {
         if self.session_dirty
             && self
                 .session_save_due
                 .is_some_and(|due| Instant::now() >= due)
         {
-            self.flush_session();
+            return self.flush_session();
         }
+        false
     }
 
     /// Creates the tab's parsed preview state ahead of time. The state entity
@@ -508,7 +539,6 @@ impl Shelfmark {
         let preview = content::preview_markdown_with_citations(&content);
 
         self.store.library.ensure_file(&path);
-        self.store.save_library();
 
         self.docs.push(Document {
             path,
@@ -532,6 +562,8 @@ impl Shelfmark {
         self.active = index;
         self.persist_session();
         self.status = None;
+        // Save last so a failure is not cleared by the successful-open status.
+        self.persist_library(cx);
         cx.notify();
     }
 
@@ -862,14 +894,14 @@ impl Shelfmark {
 
     fn add_to_folder(&mut self, path: &Path, folder_id: u64, cx: &mut Context<Self>) {
         self.store.library.add_file_to_folder(path, folder_id);
-        self.store.save_library();
+        self.persist_library(cx);
         self.expanded_folders.insert(folder_id);
         cx.notify();
     }
 
     fn remove_from_folder(&mut self, path: &Path, folder_id: u64, cx: &mut Context<Self>) {
         self.store.library.remove_file_from_folder(path, folder_id);
-        self.store.save_library();
+        self.persist_library(cx);
         cx.notify();
     }
 
@@ -958,7 +990,7 @@ impl Shelfmark {
             &name,
             &mut self.expanded_folders,
         ) {
-            self.store.save_library();
+            self.persist_library(cx);
         }
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -986,7 +1018,7 @@ impl Shelfmark {
         }) {
             self.inline_folder_edit = None;
         }
-        self.store.save_library();
+        self.persist_library(cx);
         cx.notify();
     }
 
@@ -1034,7 +1066,7 @@ impl Shelfmark {
             {
                 folder.name = name;
             }
-            self.store.save_library();
+            self.persist_library(cx);
         }
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -1069,7 +1101,7 @@ impl Shelfmark {
             return;
         };
         self.store.library.relocate_file(&old_path, &path);
-        self.store.save_library();
+        self.persist_library(cx);
         let index = self.active;
         if let Some(doc) = self.docs.get_mut(index) {
             doc.path = path;
@@ -1312,7 +1344,7 @@ impl Shelfmark {
             .library
             .files
             .retain(|file| file.path != action.path);
-        self.store.save_library();
+        self.persist_library(cx);
         for index in (0..self.docs.len()).rev() {
             if self.docs[index].path == action.path && !self.docs[index].is_dirty() {
                 self.docs.remove(index);
@@ -1354,6 +1386,19 @@ impl Shelfmark {
         window.zoom_window();
     }
 
+    fn action_open_logs(&mut self, _: &OpenLogs, _: &mut Window, cx: &mut Context<Self>) {
+        let dir = crate::logging::log_dir();
+        if !dir.is_dir() {
+            self.set_status_error(format!("Logs are not available yet ({})", dir.display()));
+            cx.notify();
+            return;
+        }
+        if let Err(error) = std::process::Command::new("open").arg(&dir).spawn() {
+            self.set_status_error(format!("Could not open logs: {error}"));
+            cx.notify();
+        }
+    }
+
     fn action_menu_edit(&mut self, _: &MenuEdit, _: &mut Window, _: &mut Context<Self>) {}
 
     fn action_next_result(&mut self, _: &NextResult, _: &mut Window, cx: &mut Context<Self>) {
@@ -1391,7 +1436,9 @@ impl Shelfmark {
     fn persist_sidebar_width(&mut self) {
         if (self.store.settings.sidebar_width - self.sidebar_width).abs() > 0.01 {
             self.store.settings.sidebar_width = self.sidebar_width;
-            self.store.save_settings();
+            if let Err(error) = self.store.save_settings() {
+                self.report_save_failure("settings", &error);
+            }
         }
     }
 
@@ -1634,6 +1681,7 @@ impl Render for Shelfmark {
             .on_action(cx.listener(Self::action_show_all))
             .on_action(cx.listener(Self::action_minimize))
             .on_action(cx.listener(Self::action_zoom))
+            .on_action(cx.listener(Self::action_open_logs))
             .on_action(cx.listener(Self::action_menu_edit))
             .on_action(cx.listener(Self::action_next_result))
             .on_action(cx.listener(Self::action_prev_result))

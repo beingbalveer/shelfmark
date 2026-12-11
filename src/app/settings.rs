@@ -29,7 +29,7 @@ impl Shelfmark {
         };
         self.dark_mode = dark;
         self.store.settings.theme = preference;
-        self.store.save_settings();
+        self.persist_settings(cx);
         crate::theme::apply(cx, dark, self.font_size);
         window.refresh();
         cx.notify();
@@ -43,7 +43,7 @@ impl Shelfmark {
     ) {
         self.font_size = font_size.clamp(13.0, 20.0);
         self.store.settings.font_size = self.font_size;
-        self.store.save_settings();
+        self.persist_settings(cx);
         crate::theme::apply(cx, self.dark_mode, self.font_size);
         window.refresh();
         cx.notify();
@@ -58,7 +58,7 @@ impl Shelfmark {
         self.font_size = 16.0;
         self.store.settings.theme = ThemePreference::Light;
         self.store.settings.font_size = self.font_size;
-        self.store.save_settings();
+        self.persist_settings(cx);
         crate::theme::apply(cx, false, self.font_size);
         window.refresh();
         cx.notify();

@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Durable log at `~/Library/Logs/Shelfmark/shelfmark.log` with size-based rotation, a panic hook, and **Help > Open Logs**.
+
+### Fixed
+
+- A folder parent cycle or an over-deep folder chain in `library.json` is repaired on load instead of hanging the sidebar; recursive folder rendering and deletion are guarded too.
+- Library, session, and settings save failures are logged and surfaced in the status bar instead of being silently dropped.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
