@@ -5,6 +5,7 @@
 //! ranking — lives here so integration tests can drive it directly.
 
 pub mod fuzzy;
+pub mod import;
 pub mod links;
 pub mod logging;
 pub mod store;

@@ -1,6 +1,6 @@
 use crate::app::{
-    CloseTab, HideApp, HideOthers, MinimizeWindow, NextTab, OpenFile, OpenLogs, PreviousTab,
-    QuitApp, SaveFile, ShowAll, ShowSettings, ShowSwitcher, SwitchToTab, ToggleMode,
+    AddFolder, CloseTab, HideApp, HideOthers, MinimizeWindow, NextTab, OpenFile, OpenLogs,
+    PreviousTab, QuitApp, SaveFile, ShowAll, ShowSettings, ShowSwitcher, SwitchToTab, ToggleMode,
     ToggleSidebar, ToggleTheme, ZoomWindow,
 };
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
@@ -29,6 +29,7 @@ fn menus() -> Vec<Menu> {
         ]),
         Menu::new("File").items(vec![
             MenuItem::action("Open…", OpenFile),
+            MenuItem::action("Add Folder…", AddFolder),
             MenuItem::separator(),
             MenuItem::action("Save", SaveFile),
             MenuItem::action("Close Tab", CloseTab),

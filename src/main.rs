@@ -7,7 +7,7 @@ mod theme;
 mod watcher;
 mod window;
 
-pub use shelfmark::{fuzzy, links, logging, store, switcher};
+pub use shelfmark::{fuzzy, import, links, logging, store, switcher};
 
 use app::{
     CloseTab, Dismiss, HideApp, HideOthers, MinimizeWindow, NextResult, NextTab, OpenFile,

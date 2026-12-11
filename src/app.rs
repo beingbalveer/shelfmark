@@ -1,6 +1,8 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::base::input::Escape;
@@ -18,6 +20,7 @@ mod settings;
 mod sidebar;
 mod status;
 
+use crate::import::{self};
 use crate::links::{self, LinkError, is_markdown};
 use crate::platform;
 use crate::store::{
@@ -68,6 +71,7 @@ actions!(
     shelfmark,
     [
         OpenFile,
+        AddFolder,
         ShowSwitcher,
         ToggleMode,
         SaveFile,
@@ -225,6 +229,17 @@ struct InlineFolderEdit {
     parent_was_expanded: bool,
 }
 
+/// State for one in-flight folder import. The scan itself runs on the
+/// background executor; the `progress` counter is refreshed by a foreground
+/// ticker so the UI never blocks on filesystem work.
+struct ImportJob {
+    cancel: Arc<AtomicBool>,
+    found: Arc<AtomicUsize>,
+    label: SharedString,
+    progress: usize,
+    target: Option<u64>,
+}
+
 pub struct Shelfmark {
     store: Store,
     docs: Vec<Document>,
@@ -263,6 +278,7 @@ pub struct Shelfmark {
     status_is_error: bool,
     pending_close: Option<PathBuf>,
     pending_quit: bool,
+    import: Option<ImportJob>,
 
     session_dirty: bool,
 
@@ -428,6 +444,7 @@ impl Shelfmark {
             status_is_error: false,
             pending_close: None,
             pending_quit: false,
+            import: None,
             session_dirty: false,
             watcher_task: Task::ready(()),
             platform_task: Task::ready(()),
@@ -1395,6 +1412,204 @@ impl Shelfmark {
         !self.watches_ok || self.docs.iter().any(|doc| doc.is_dirty() || doc.missing)
     }
 
+    // MARK: - Import
+
+    fn action_add_folder(&mut self, _: &AddFolder, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = rfd::FileDialog::new()
+            .set_title("Add Folder to Library")
+            .pick_folder()
+        else {
+            return;
+        };
+        self.start_import(vec![root], None, window, cx);
+    }
+
+    /// Routes an external drop of files and folders. Directories start the
+    /// recursive import, Markdown files keep the existing tab-opening behavior,
+    /// and unsupported files get an explicit skipped message.
+    fn handle_drop(
+        &mut self,
+        paths: Vec<PathBuf>,
+        target: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut roots = Vec::new();
+        let mut files = Vec::new();
+        let mut unsupported = 0usize;
+        for path in paths {
+            match fs::metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => roots.push(path),
+                Ok(_) if is_markdown(&path) => files.push(path),
+                _ => unsupported += 1,
+            }
+        }
+
+        if !files.is_empty() {
+            self.open_paths(files, window, cx);
+        }
+        if !roots.is_empty() {
+            self.start_import(roots, target, window, cx);
+        } else if unsupported > 0 {
+            self.set_status(skipped_drop_message(unsupported), cx);
+            cx.notify();
+        }
+    }
+
+    /// Starts one cancellable background scan and applies it when it finishes.
+    fn start_import(
+        &mut self,
+        roots: Vec<PathBuf>,
+        target: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if roots.is_empty() {
+            return;
+        }
+        if self.import.is_some() {
+            self.set_status("An import is already running · Cancel it first", cx);
+            cx.notify();
+            return;
+        }
+        let label: SharedString = if roots.len() == 1 {
+            roots[0]
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| roots[0].display().to_string())
+                .into()
+        } else {
+            format!("{} folders", roots.len()).into()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let found = Arc::new(AtomicUsize::new(0));
+        self.import = Some(ImportJob {
+            cancel: cancel.clone(),
+            found: found.clone(),
+            label,
+            progress: 0,
+            target,
+        });
+        self.status = None;
+        self.status_is_error = false;
+
+        let scan =
+            cx.background_executor().spawn({
+                let roots = roots.clone();
+                let found = found.clone();
+                let cancel = cancel.clone();
+                async move {
+                    import::scan_markdown_trees(&roots, import::MAX_IMPORT_FILES, &cancel, &found)
+                }
+            });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = scan.await;
+            let _ = this.update_in(cx, |this, _window, cx| this.finish_import(outcome, cx));
+        })
+        .detach();
+
+        self.start_import_ticker(window, cx);
+        cx.notify();
+    }
+
+    /// Copies the background scan's found-file count into the visible job so
+    /// the status bar can show live progress without polling the filesystem.
+    fn start_import_ticker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(job) = &self.import else {
+            return;
+        };
+        let found = job.found.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let alive = this.update_in(cx, |this, _window, cx| {
+                    let Some(job) = this.import.as_mut() else {
+                        return false;
+                    };
+                    let found = found.load(Ordering::Relaxed);
+                    if found != job.progress {
+                        job.progress = found;
+                        cx.notify();
+                    }
+                    true
+                });
+                if !alive.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn finish_import(&mut self, outcome: import::ScanOutcome, cx: &mut Context<Self>) {
+        let Some(job) = self.import.take() else {
+            return;
+        };
+        if outcome.cancelled {
+            self.set_status("Import cancelled", cx);
+            cx.notify();
+            return;
+        }
+        if outcome.files.is_empty() {
+            let mut message = String::from("No Markdown files found");
+            if outcome.unreadable_dirs > 0 {
+                message.push_str(&format!(
+                    " · {} unreadable {}",
+                    outcome.unreadable_dirs,
+                    plural(outcome.unreadable_dirs, "directory", "directories"),
+                ));
+            }
+            self.set_status(message, cx);
+            cx.notify();
+            return;
+        }
+
+        // The target folder can disappear while the scan runs; fall back to the
+        // inbox rather than dropping the imported files.
+        let target = job.target.filter(|id| {
+            self.store
+                .library
+                .folders
+                .iter()
+                .any(|folder| folder.id == *id)
+        });
+        let stats = self.store.library.import_files(&outcome.files, target);
+        self.store.save_library();
+        if let Some(folder) = target {
+            self.expanded_folders.insert(folder);
+        }
+
+        let mut message = format!(
+            "Imported {} {} · {} skipped (already in library) · {} failed (unreadable)",
+            stats.added,
+            plural(stats.added, "file", "files"),
+            stats.skipped_existing,
+            outcome.unreadable_dirs,
+        );
+        if outcome.truncated {
+            message.push_str(&format!(
+                " · stopped at the {}-file cap",
+                import::MAX_IMPORT_FILES
+            ));
+        }
+        self.set_status(message, cx);
+        cx.notify();
+    }
+
+    /// Requests cancellation of the running import. The scan notices the flag
+    /// at its next entry and reports `Import cancelled`.
+    fn cancel_import(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(job) = &self.import else {
+            return false;
+        };
+        job.cancel.store(true, Ordering::Relaxed);
+        cx.notify();
+        true
+    }
+
     // MARK: - Library
 
     fn add_to_folder(&mut self, path: &Path, folder_id: u64, cx: &mut Context<Self>) {
@@ -1804,6 +2019,9 @@ impl Shelfmark {
     }
 
     fn action_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_import(cx) {
+            return;
+        }
         if self.inline_folder_edit.is_some()
             && self
                 .inline_input
@@ -2073,6 +2291,18 @@ fn active_after_removal(active: usize, removed: usize, remaining: usize) -> usiz
     }
 }
 
+fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
+    if count == 1 { singular } else { plural }
+}
+
+fn skipped_drop_message(count: usize) -> String {
+    format!(
+        "Skipped {} non-Markdown {}",
+        count,
+        plural(count, "file", "files")
+    )
+}
+
 fn remove_folder_draft(
     library: &mut Library,
     edit: &InlineFolderEdit,
@@ -2283,6 +2513,7 @@ impl Render for Shelfmark {
                 this.child(self.render_close_dialog(cx))
             })
             .on_action(cx.listener(Self::action_open))
+            .on_action(cx.listener(Self::action_add_folder))
             .on_action(cx.listener(Self::action_switcher))
             .on_action(cx.listener(Self::action_toggle))
             .on_action(cx.listener(Self::action_copy_preview_selection))
@@ -2312,7 +2543,7 @@ impl Render for Shelfmark {
             .on_action(cx.listener(Self::action_prev_result))
             .on_action(cx.listener(Self::action_quit))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.open_paths(paths.paths().to_vec(), window, cx);
+                this.handle_drop(paths.paths().to_vec(), None, window, cx);
             }))
     }
 }
@@ -2323,7 +2554,7 @@ mod tests {
         DirtyMarker, DiskChange, DiskObservation, InlineFolderEdit, MAX_PREVIEW_BYTES,
         active_after_removal, cancel_folder_draft, classify_disk_change, commit_folder_draft,
         content::preview_markdown, content_hash, file_needs_plain_text, library_changed,
-        load_document,
+        load_document, skipped_drop_message,
     };
     use crate::links::is_markdown;
     use crate::store::Library;
@@ -2462,6 +2693,12 @@ mod tests {
             content,
             modified_changed: true,
         }
+    }
+
+    #[test]
+    fn skipped_drop_message_is_pluralized() {
+        assert_eq!(skipped_drop_message(1), "Skipped 1 non-Markdown file");
+        assert_eq!(skipped_drop_message(3), "Skipped 3 non-Markdown files");
     }
 
     #[test]

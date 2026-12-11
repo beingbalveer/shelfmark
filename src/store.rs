@@ -157,6 +157,12 @@ impl NormalizeReport {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportStats {
+    pub added: usize,
+    pub skipped_existing: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowRect {
     pub x: f32,
@@ -728,6 +734,38 @@ impl Library {
             folders: Vec::new(),
         });
         id
+    }
+
+    /// Adds every scanned Markdown file in one pass.
+    ///
+    /// Paths already in the library are counted as skipped and left untouched,
+    /// so a re-import never moves a document out of its folder. A target folder
+    /// that no longer exists falls back to the inbox.
+    pub fn import_files(&mut self, paths: &[PathBuf], folder: Option<u64>) -> ImportStats {
+        let folder = folder.filter(|id| self.folders.iter().any(|folder| folder.id == *id));
+        let mut seen: HashSet<PathBuf> = self.files.iter().map(|file| file.path.clone()).collect();
+        let mut stats = ImportStats::default();
+        for path in paths {
+            let canonical = canonical_path(path);
+            if !seen.insert(canonical.clone()) {
+                stats.skipped_existing += 1;
+                continue;
+            }
+            let name = canonical
+                .file_stem()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Untitled".to_string());
+            let id = self.next_id();
+            self.files.push(LibraryFile {
+                id,
+                path: canonical,
+                name,
+                in_inbox: folder.is_none(),
+                folders: folder.into_iter().collect(),
+            });
+            stats.added += 1;
+        }
+        stats
     }
 
     pub fn relocate_file(&mut self, old_path: &Path, new_path: &Path) -> u64 {
@@ -2005,5 +2043,117 @@ mod tests {
         );
         assert_eq!(library.move_folder(1, None), Ok(()));
         assert_eq!(library.folder(1).unwrap().parent, None);
+    }
+
+    #[test]
+    fn importing_files_places_new_documents_in_the_target_folder() {
+        let (first, second) = temp_paths();
+        let mut library = Library::default();
+        let folder = library.create_folder(None);
+
+        let stats = library.import_files(&[first.clone(), second.clone()], Some(folder));
+
+        assert_eq!(
+            stats,
+            ImportStats {
+                added: 2,
+                skipped_existing: 0,
+            }
+        );
+        assert_eq!(library.files.len(), 2);
+        assert_eq!(library.files_in_folder(folder).len(), 2);
+        assert!(library.files.iter().all(|file| !file.in_inbox));
+        assert_eq!(library.files[0].path, canonical_path(&first));
+        assert_eq!(library.files[0].name, "one");
+    }
+
+    #[test]
+    fn importing_duplicates_keeps_existing_assignments() {
+        let (first, second) = temp_paths();
+        let mut library = Library::default();
+        let existing_folder = library.create_folder(None);
+        let target = library.create_folder(None);
+        library.add_file_to_folder(&first, existing_folder);
+        let existing_id = library.files[0].id;
+        let alias = first.parent().unwrap().join(".").join("one.md");
+
+        let stats = library.import_files(&[first, alias, second], Some(target));
+
+        assert_eq!(
+            stats,
+            ImportStats {
+                added: 1,
+                skipped_existing: 2,
+            }
+        );
+        assert_eq!(library.files.len(), 2);
+        let existing = library
+            .files
+            .iter()
+            .find(|file| file.id == existing_id)
+            .unwrap();
+        assert_eq!(existing.folders, vec![existing_folder]);
+        assert!(!existing.in_inbox);
+        assert_eq!(library.files_in_folder(target).len(), 1);
+    }
+
+    #[test]
+    fn importing_without_a_folder_lands_in_the_inbox() {
+        let (first, _) = temp_paths();
+        let mut library = Library::default();
+
+        let stats = library.import_files(&[first], None);
+
+        assert_eq!(stats.added, 1);
+        assert!(library.files[0].in_inbox);
+        assert!(library.files[0].folders.is_empty());
+    }
+
+    #[test]
+    fn importing_into_a_deleted_folder_falls_back_to_the_inbox() {
+        let (first, _) = temp_paths();
+        let mut library = Library::default();
+        let folder = library.create_folder(None);
+        library.delete_folder(folder);
+
+        let stats = library.import_files(&[first], Some(folder));
+
+        assert_eq!(stats.added, 1);
+        assert!(library.files[0].in_inbox);
+        assert!(library.files[0].folders.is_empty());
+    }
+
+    #[test]
+    fn scanning_a_tree_then_importing_counts_files_and_never_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let nested = root.join("nested/deeper");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        fs::write(root.join("root.md"), "# root").unwrap();
+        fs::write(root.join("nested/a.md"), "# a").unwrap();
+        fs::write(nested.join("b.markdown"), "# b").unwrap();
+        fs::write(root.join(".git/ignored.md"), "# git").unwrap();
+        fs::write(root.join("node_modules/pkg/vendor.md"), "# vendor").unwrap();
+        fs::write(root.join(".hidden.md"), "# hidden").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root, root.join("nested/loop")).unwrap();
+
+        let outcome = crate::import::scan_markdown_tree(root);
+        assert_eq!(outcome.files.len(), 3);
+
+        let mut library = Library::default();
+        let folder = library.create_folder(None);
+        let first = library.import_files(&outcome.files, Some(folder));
+        assert_eq!(first.added, 3);
+        assert_eq!(library.files.len(), 3);
+        assert_eq!(library.files_in_folder(folder).len(), 3);
+
+        let again = library.import_files(&outcome.files, None);
+        assert_eq!(again.added, 0);
+        assert_eq!(again.skipped_existing, 3);
+        assert_eq!(library.files.len(), 3);
+        assert_eq!(library.files_in_folder(folder).len(), 3);
     }
 }

@@ -86,6 +86,37 @@ impl Shelfmark {
                     .items_center()
                     .gap(px(12.))
                     .flex_shrink_0()
+                    .when_some(self.import.as_ref(), |this, job| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .flex_shrink_0()
+                                .child(
+                                    Icon::new(IconName::FolderOpen)
+                                        .with_size(px(13.))
+                                        .text_color(extra.on_surface_variant),
+                                )
+                                .child(div().text_size(px(11.5)).truncate().child(format!(
+                                    "Importing {}… {} files found",
+                                    job.label,
+                                    format_count(job.progress)
+                                )))
+                                .child(
+                                    div()
+                                        .id("cancel-import")
+                                        .cursor_pointer()
+                                        .px(px(4.))
+                                        .rounded(px(3.))
+                                        .hover(|style| style.bg(extra.surface_container))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_import(cx);
+                                        }))
+                                        .child("Cancel"),
+                                ),
+                        )
+                    })
                     .when(
                         doc.is_some_and(|doc| !doc.missing && !doc.loading),
                         |this| {

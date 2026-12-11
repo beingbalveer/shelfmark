@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `scripts/setup-github.sh` to apply squash-only merges, automatic head-branch deletion, labels, and `main` branch protection idempotently.
 - Durable log at `~/Library/Logs/Shelfmark/shelfmark.log` with size-based rotation, a panic hook, and **Help > Open Logs**.
 - Unit tests for the content hash, dirty marker, oversized-file threshold, and off-thread loader.
+- **File > Add Folder…** and folder drops now import nested Markdown trees into the library in one background, cancellable scan, with added/skipped/failed counts and a visible message for unsupported drops.
 
 ### Fixed
 

@@ -535,6 +535,9 @@ impl Shelfmark {
             .on_drop(cx.listener(move |this, drag: &DragFolder, _, cx| {
                 this.move_folder_to(drag.id, Some(folder_id), cx)
             }))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                this.handle_drop(paths.paths().to_vec(), Some(folder_id), window, cx);
+            }))
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<DragFolder>, _, cx| {
                     let inside = event.bounds.contains(&event.event.position);
