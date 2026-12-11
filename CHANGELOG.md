@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `docs/PROCESS.md` documenting the development pipeline, definitions of ready and done, label taxonomy, and merge rules.
+- `scripts/setup-github.sh` to apply squash-only merges, automatic head-branch deletion, labels, and `main` branch protection idempotently.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

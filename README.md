@@ -162,6 +162,10 @@ scripts/              release packaging and debug bundle runner
 tools/                vector icon renderer
 ```
 
+## Contributing
+
+Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup, local checks, and the pull-request workflow. [docs/PROCESS.md](docs/PROCESS.md) documents the issue flow, the definitions of ready and done, the label taxonomy, and the branch-protection and merge rules.
+
 ## License
 
 Shelfmark is released under the [MIT License](LICENSE). That covers the application source together with the bundled assets in this repository, including the app icon and screenshots.
