@@ -90,35 +90,121 @@ actions!(
     ]
 );
 
+/// Files larger than this skip rich preview rendering and open in Edit mode.
+/// The check runs on the loading executor, never on the UI thread.
+const MAX_PREVIEW_BYTES: u64 = 10 * 1024 * 1024;
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// 64-bit FNV-1a over the UTF-8 bytes. Used only as a change detector for the
+/// dirty flag, never for anything security-related.
+fn content_hash(content: &str) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS;
+    for byte in content.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// A compact replacement for keeping a second full copy of the document text:
+/// the hash of the bytes last written to disk and the hash of the live bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirtyMarker {
+    saved_hash: u64,
+    current_hash: u64,
+}
+
+impl DirtyMarker {
+    fn new(content: &str) -> Self {
+        let hash = content_hash(content);
+        Self {
+            saved_hash: hash,
+            current_hash: hash,
+        }
+    }
+
+    fn update(&mut self, content: &str) {
+        self.current_hash = content_hash(content);
+    }
+
+    fn mark_saved(&mut self) {
+        self.saved_hash = self.current_hash;
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.saved_hash != self.current_hash
+    }
+}
+
+fn file_needs_plain_text(len: u64) -> bool {
+    len > MAX_PREVIEW_BYTES
+}
+
+/// Everything the UI needs from a file read off the UI thread.
+struct LoadedFile {
+    content: String,
+    modified: Option<SystemTime>,
+    oversized: bool,
+}
+
+fn load_document(path: &Path) -> Result<LoadedFile, String> {
+    let metadata = fs::metadata(path)
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
+    let oversized = file_needs_plain_text(metadata.len());
+    let content = fs::read_to_string(path)
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
+    Ok(LoadedFile {
+        modified: metadata.modified().ok(),
+        // Re-check the real length: the file may have grown since metadata.
+        oversized: oversized || file_needs_plain_text(content.len() as u64),
+        content,
+    })
+}
+
 struct Document {
     path: PathBuf,
     title: SharedString,
+    /// The one canonical copy of the document text.
     content: String,
-    /// Citation-transformed Markdown handed to the preview text view.
-    preview: SharedString,
-    /// Parsed preview state, kept for the lifetime of the tab so switching
-    /// tabs never reparses the document or paints a blank frame.
+    dirty: DirtyMarker,
+    /// Bumped whenever `content` changes; async preview work only applies when
+    /// it still matches the revision it was started from.
+    revision: u64,
+    loading: bool,
+    /// Unique id of the in-flight load, so a stale completion cannot apply to a
+    /// closed or reloaded tab.
+    load_id: u64,
+    load_task: Option<Task<()>>,
+    /// The file is too large for rich preview rendering and opens in Edit mode.
+    preview_capped: bool,
+    /// Parsed preview state. Only the active Preview tab keeps one alive.
     preview_state: Option<Entity<TextViewState>>,
-    preview_revision: u64,
     preview_state_revision: u64,
+    preview_pending: bool,
+    preview_task: Option<Task<()>>,
     preview_scroll: ScrollHandle,
-    saved_content: String,
     mode: ViewMode,
     editor: Option<Entity<EditorState>>,
     editor_subscription: Option<Subscription>,
     modified: Option<SystemTime>,
     external_change: bool,
     missing: bool,
+    /// Opened from the saved session: a failed load marks the tab missing
+    /// instead of removing it.
+    restored: bool,
 }
 
 impl Document {
     fn is_dirty(&self) -> bool {
-        self.content != self.saved_content
+        self.dirty.is_dirty()
     }
 
-    fn refresh_preview(&mut self) {
-        self.preview = content::preview_markdown_with_citations(&self.content);
-        self.preview_revision = self.preview_revision.wrapping_add(1);
+    fn set_content(&mut self, content: String) {
+        self.content = content;
+        self.dirty.update(&self.content);
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
@@ -169,6 +255,7 @@ pub struct Shelfmark {
     session_dirty: bool,
     session_save_due: Option<Instant>,
 
+    next_load_id: u64,
     live_reload_task: Task<()>,
 }
 
@@ -270,6 +357,7 @@ impl Shelfmark {
             pending_quit: false,
             session_dirty: false,
             session_save_due: None,
+            next_load_id: 0,
             live_reload_task: Task::ready(()),
         };
 
@@ -332,10 +420,6 @@ impl Shelfmark {
         let mut restored = Vec::new();
         for (index, path) in self.store.session.files.clone().into_iter().enumerate() {
             let path = canonical_path(&path);
-            let (content, missing) = match fs::read_to_string(&path) {
-                Ok(content) => (content, false),
-                Err(_) => (String::new(), true),
-            };
             let mode = self
                 .store
                 .session
@@ -347,24 +431,28 @@ impl Shelfmark {
                 .file_stem()
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| "Untitled".into());
-            let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
-            let preview = content::preview_markdown_with_citations(&content);
             restored.push(Document {
-                path: path.clone(),
+                path,
                 title: title.into(),
-                content: content.clone(),
-                preview,
+                content: String::new(),
+                dirty: DirtyMarker::new(""),
+                revision: 0,
+                loading: true,
+                load_id: 0,
+                load_task: None,
+                preview_capped: false,
                 preview_state: None,
-                preview_revision: 0,
                 preview_state_revision: 0,
+                preview_pending: false,
+                preview_task: None,
                 preview_scroll: ScrollHandle::new(),
-                saved_content: content,
                 mode,
                 editor: None,
                 editor_subscription: None,
-                modified,
+                modified: None,
                 external_change: false,
-                missing,
+                missing: false,
+                restored: true,
             });
         }
 
@@ -377,12 +465,7 @@ impl Shelfmark {
         self.persist_session();
 
         for index in 0..self.docs.len() {
-            if !self.docs[index].missing {
-                self.ensure_preview_state(index, cx);
-            }
-            if self.docs[index].mode == ViewMode::Edit && !self.docs[index].missing {
-                self.attach_editor(index, window, cx);
-            }
+            self.start_load(index, window, cx);
         }
 
         cx.notify();
