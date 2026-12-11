@@ -10,7 +10,9 @@ authors = ["Balveer Dhanoriya <balveer2011@live.in>"]
 publish = false
 
 [dependencies]
+async-channel = "2"
 gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-pre", "component", "assets", "syntect"] }
+notify = "9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rfd = "0.15"

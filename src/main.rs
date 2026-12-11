@@ -5,6 +5,7 @@ mod menu;
 mod platform;
 mod store;
 mod theme;
+mod watcher;
 
 use app::{
     CloseTab, Dismiss, HideApp, HideOthers, MinimizeWindow, NextResult, NextTab, OpenFile,

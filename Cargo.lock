@@ -5752,8 +5752,10 @@ dependencies = [
 name = "shelfmark"
 version = "0.2.0"
 dependencies = [
+ "async-channel",
  "cocoa",
  "gpui-kit",
+ "notify",
  "objc",
  "rfd",
  "serde",
