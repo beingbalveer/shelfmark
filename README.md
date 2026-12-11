@@ -99,7 +99,9 @@ dist/Shelfmark.app
 dist/Shelfmark-<version>.dmg
 ```
 
-Local builds are ad-hoc signed with hardened runtime. They are not notarized; for external distribution, sign with a Developer ID and notarize.
+`./scripts/bundle.sh` composes into two steps: `--app-only` builds and signs just `dist/Shelfmark.app`, and `--dmg-only` packages an existing app without rebuilding or re-signing it. `SHELFMARK_BINARY=<path>` reuses an existing binary, `SHELFMARK_SIGN_ID` selects the codesign identity, and `SHELFMARK_BUILD_NUMBER` sets `CFBundleVersion`.
+
+Local builds are ad-hoc signed with the hardened runtime and are not notarized, so macOS warns on first launch. Official [GitHub Releases](https://github.com/beingbalveer/shelfmark/releases) ship as one universal binary for Apple Silicon and Intel, and are signed with a Developer ID, notarized, and stapled when the release secrets are configured — see [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Keyboard shortcuts
 

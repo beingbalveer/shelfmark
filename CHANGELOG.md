@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Universal (Apple Silicon + Intel) release DMG published from a tag-triggered GitHub workflow, with Developer ID signing, notarization, stapling, and `SHA256SUMS` when Apple credentials are configured.
 - Native Markdown preview with headings, lists, tables, blockquotes, inline code, syntax-highlighted fenced code, links, task lists, and selectable text.
 - Native editor with soft wrap, line numbers, `⌘S` saves, and atomic temp-file + rename writes.
 - Virtual folder library with nested folders, multi-folder membership, drag and drop, rename, and safe deletion that never touches files on disk.
@@ -37,6 +38,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- `scripts/bundle.sh` is now composable: `--app-only`, `--dmg-only`, `SHELFMARK_BINARY`, `SHELFMARK_SIGN_ID`, and `SHELFMARK_BUILD_NUMBER`.
+- The app bundle identifier is `com.balveerdhanoriya.shelfmark`, `CFBundleShortVersionString` follows `Cargo.toml`, and `CFBundleVersion` follows the build number instead of a hardcoded `1`.
 - Renamed the project and application bundle to Shelfmark.
 - Replaced the app icon with a vector-rendered V2 mark and regenerated every iconset size.
 - Moved persistent data to `~/Library/Application Support/Shelfmark`.

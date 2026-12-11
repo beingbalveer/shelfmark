@@ -1,0 +1,195 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Universal signed DMG
+    runs-on: macos-14
+    timeout-minutes: 45
+    env:
+      SIGN_ID: ${{ secrets.SIGN_ID }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+      APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag
+        run: |
+          set -euo pipefail
+          version="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "::error::Could not read the package version from Cargo.toml"
+            exit 1
+          fi
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version (expected v$version)."
+            exit 1
+          fi
+          if [ "$(git cat-file -t "$GITHUB_REF_NAME")" != "tag" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME must be annotated (lightweight tags produce empty release notes)."
+            exit 1
+          fi
+
+      - name: Validate signing configuration
+        id: signing
+        run: |
+          set -euo pipefail
+          present=0
+          for value in "${SIGN_ID:-}" "${APPLE_ID:-}" "${APPLE_TEAM_ID:-}" "${APPLE_APP_PASSWORD:-}"; do
+            if [ -n "$value" ]; then
+              present=$((present + 1))
+            fi
+          done
+          if [ "$present" -eq 0 ]; then
+            if [ -n "${APPLE_CERTIFICATE_P12:-}" ] || [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+              echo "::error::Certificate secrets are set but SIGN_ID, APPLE_ID, APPLE_TEAM_ID, and APPLE_APP_PASSWORD are not."
+              exit 1
+            fi
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No Apple signing secrets configured; publishing an unsigned, unnotarized DMG."
+          elif [ "$present" -eq 4 ]; then
+            if [ -z "${APPLE_CERTIFICATE_P12:-}" ]; then
+              echo "::error::SIGN_ID is set but APPLE_CERTIFICATE_P12 is not. A hosted macos-14 runner has no Developer ID certificate in its keychain; add APPLE_CERTIFICATE_P12 and APPLE_CERTIFICATE_PASSWORD, or unset all signing secrets."
+              exit 1
+            fi
+            if [ -z "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+              echo "::error::APPLE_CERTIFICATE_P12 is set but APPLE_CERTIFICATE_PASSWORD is not."
+              exit 1
+            fi
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Partial signing configuration: set all of SIGN_ID, APPLE_ID, APPLE_TEAM_ID, and APPLE_APP_PASSWORD, or none of them."
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build universal binary
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p target/universal
+          lipo -create \
+            target/aarch64-apple-darwin/release/shelfmark \
+            target/x86_64-apple-darwin/release/shelfmark \
+            -output target/universal/shelfmark
+          lipo -verify_arch arm64 target/universal/shelfmark
+          lipo -verify_arch x86_64 target/universal/shelfmark
+
+      - name: Import Developer ID certificate
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          KEYCHAIN_PASSWORD: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/shelfmark-signing.keychain-db"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          echo "$APPLE_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security import "$RUNNER_TEMP/developer-id.p12" \
+            -k "$keychain" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12
+          security set-key-partition-list \
+            -S apple-tool:,apple: \
+            -k "$KEYCHAIN_PASSWORD" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" \
+            $(security list-keychains -d user | sed -e 's/^[[:space:]]*//' -e 's/"//g')
+          if ! security find-identity -v -p codesigning "$keychain" | grep -q "Developer ID Application"; then
+            echo "::error::No Developer ID Application identity found after importing APPLE_CERTIFICATE_P12."
+            exit 1
+          fi
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+
+      - name: Bundle the app
+        run: |
+          set -euo pipefail
+          export SHELFMARK_BINARY=target/universal/shelfmark
+          export SHELFMARK_BUILD_NUMBER="$GITHUB_RUN_NUMBER"
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            export SHELFMARK_SIGN_ID="$SIGN_ID"
+          fi
+          ./scripts/bundle.sh --app-only
+
+      - name: Notarize and staple
+        if: steps.signing.outputs.signed == 'true'
+        run: |
+          set -euo pipefail
+          codesign --verify --deep --strict --verbose=2 dist/Shelfmark.app
+          ditto -c -z -k dist/Shelfmark.app "$RUNNER_TEMP/Shelfmark.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/Shelfmark.zip" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --wait
+          xcrun stapler staple dist/Shelfmark.app
+          xcrun stapler validate dist/Shelfmark.app
+          spctl --assess --type execute --verbose=2 dist/Shelfmark.app
+
+      - name: Clean up signing keychain
+        if: always() && steps.signing.outputs.signed == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/shelfmark-signing.keychain-db" || true
+
+      - name: Package the DMG
+        run: |
+          set -euo pipefail
+          ./scripts/bundle.sh --dmg-only
+          version="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          hdiutil verify "dist/Shelfmark-${version}.dmg"
+
+      - name: Write checksums
+        run: |
+          set -euo pipefail
+          version="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          (cd dist && shasum -a 256 "Shelfmark-${version}.dmg" > SHA256SUMS)
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          dmg="dist/Shelfmark-${version}.dmg"
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            gh release create "$GITHUB_REF_NAME" "$dmg" dist/SHA256SUMS \
+              --title "Shelfmark ${GITHUB_REF_NAME#v}" \
+              --notes-from-tag
+          else
+            notes="$RUNNER_TEMP/release-notes.md"
+            git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > "$notes"
+            {
+              echo
+              echo "---"
+              echo
+              echo "**This build is not signed or notarized.** macOS Gatekeeper may block it on first launch."
+              echo "Right-click the app and choose **Open**, or build from source."
+            } >> "$notes"
+            gh release create "$GITHUB_REF_NAME" "$dmg" dist/SHA256SUMS \
+              --title "Shelfmark ${GITHUB_REF_NAME#v}" \
+              --notes-file "$notes"
+          fi

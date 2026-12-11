@@ -1,115 +1,157 @@
 # Releasing Shelfmark
 
-This is the manual release path for the current code. Tag-driven automation is
-planned; this document will be updated when it lands.
+Shelfmark releases are built by `.github/workflows/release.yml`, triggered by
+pushing an annotated tag that matches the version in `Cargo.toml`. The workflow
+produces one universal DMG (Apple Silicon + Intel), optionally signs and
+notarizes it with a Developer ID, and publishes it with `SHA256SUMS`.
 
-## 1. Prepare the version
+## Requirements
 
-1. Pick the next [Semantic Versioning](https://semver.org) version.
-2. Move the unreleased entries in `CHANGELOG.md` into a new section for that
-   version with today's date.
-3. Update `version` in `Cargo.toml`. Run `cargo build --release` (or
-   `cargo check`) so `Cargo.lock` records the new package version.
-4. Run the local checks:
+- An [Apple Developer Program](https://developer.apple.com/programs/) membership.
+- A **Developer ID Application** certificate exported as a `.p12` file.
+- An app-specific password for the Apple ID used with `notarytool`
+  ([appleid.apple.com](https://appleid.apple.com) → Sign-In and Security →
+  App-Specific Passwords).
+- A repository admin to configure secrets.
+
+## Secrets
+
+| Secret | Required | Purpose |
+| --- | --- | --- |
+| `SIGN_ID` | For signed builds | Full codesign identity, e.g. `Developer ID Application: Balveer Dhanoriya (ABCDE12345)`. |
+| `APPLE_ID` | For signed builds | Apple ID email used for notarization. |
+| `APPLE_TEAM_ID` | For signed builds | 10-character Apple Developer Team ID. |
+| `APPLE_APP_PASSWORD` | For signed builds | App-specific password for `notarytool`. |
+| `APPLE_CERTIFICATE_P12` | For signed builds | Base64-encoded Developer ID Application certificate (`.p12`). |
+| `APPLE_CERTIFICATE_PASSWORD` | For signed builds | Password used when exporting the `.p12`. |
+
+Set them with `gh secret set`:
+
+```bash
+gh secret set SIGN_ID --body "Developer ID Application: Balveer Dhanoriya (ABCDE12345)"
+gh secret set APPLE_ID --body "you@example.com"
+gh secret set APPLE_TEAM_ID --body "ABCDE12345"
+gh secret set APPLE_APP_PASSWORD --body "abcd-efgh-ijkl-mnop"
+base64 < developer-id-application.p12 | tr -d '\n' | gh secret set APPLE_CERTIFICATE_P12
+gh secret set APPLE_CERTIFICATE_PASSWORD --body "p12-export-password"
+```
+
+`APPLE_CERTIFICATE_P12` and `APPLE_CERTIFICATE_PASSWORD` are required because a
+GitHub-hosted `macos-14` runner has no Developer ID certificate in its keychain.
+The workflow imports the certificate into a temporary keychain and deletes the
+keychain at the end of the job.
+
+Signing is all-or-nothing: set every signing secret, or none. A partial
+configuration fails the workflow before it builds anything. With no secrets the
+release still publishes, but as an **unsigned, unnotarized** DMG with a warning
+in the release notes and a Gatekeeper prompt on first launch.
+
+## Cut a release
+
+1. **Bump the version.**
 
    ```bash
-   cargo fmt --check
-   cargo clippy --all-targets --locked -- -D warnings
-   cargo test --locked
+   # Cargo.toml
+   version = "0.3.0"
    ```
 
-5. Commit the version bump and changelog together.
+   Then update `Cargo.lock` (`cargo check`) and add a `CHANGELOG.md` entry.
 
-## 2. Build the app and DMG
+2. **Merge to `main`.** The tag must point at a commit that is already on
+   `main`, with CI green.
 
-```bash
-./scripts/bundle.sh
-```
+3. **Tag the release** from `main`, with an annotation (the workflow rejects
+   lightweight tags because `--notes-from-tag` would produce empty notes):
 
-The script builds the release binary, writes an ad-hoc signed app with hardened
-runtime to `dist/Shelfmark.app`, and creates
-`dist/Shelfmark-<version>.dmg` containing that app plus an `/Applications`
-shortcut. It also stamps the bundle version from `Cargo.toml`.
+   ```bash
+   git switch main
+   git pull --ff-only
+   git tag -a v0.3.0 -m "Shelfmark 0.3.0"
+   git push origin v0.3.0
+   ```
 
-`bundle.sh` is not notarized and is not a Developer ID build. Use it for local
-use; external distribution needs the signing steps below.
+4. **Watch the workflow.**
 
-## 3. Sign with a Developer ID
+   ```bash
+   gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
+   ```
 
-Sign the app inside the bundle after `bundle.sh` has produced it:
+The workflow fails before building when the tag does not equal
+`v$(Cargo.toml version)`, so fix the version or the tag rather than re-running.
 
-```bash
-codesign --force --deep --options runtime --timestamp \
-  --sign "Developer ID Application: <Name> (<TEAM_ID>)" \
-  dist/Shelfmark.app
-codesign --verify --deep --strict --verbose=2 dist/Shelfmark.app
-```
+## What the build produces
 
-## 4. Notarize and staple
+- `dist/Shelfmark.app` — universal Mach-O (`arm64` + `x86_64`), signed with the
+  Developer ID when configured, notarized and stapled.
+- `dist/Shelfmark-<version>.dmg` — compressed DMG containing the app and an
+  `/Applications` symlink.
+- `dist/SHA256SUMS` — SHA-256 of the DMG.
 
-Create a zip for the notary service, submit it, then staple the ticket to the
-app:
+`CFBundleShortVersionString` comes from `Cargo.toml`;
+`CFBundleVersion` is `GITHUB_RUN_NUMBER` in CI (override locally with
+`SHELFMARK_BUILD_NUMBER`). `GITHUB_RUN_NUMBER` increases with every workflow
+run, so each release gets a unique build number.
 
-```bash
-ditto -c -z -k dist/Shelfmark.app dist/Shelfmark.zip
-xcrun notarytool submit dist/Shelfmark.zip --wait \
-  --apple-id "<APPLE_ID>" --team-id "<TEAM_ID>" --password "<APP_SPECIFIC_PASSWORD>"
-xcrun stapler staple dist/Shelfmark.app
-xcrun stapler validate dist/Shelfmark.app
-```
-
-## 5. Rebuild the DMG
-
-`bundle.sh` cuts its DMG before you sign, so that DMG contains the ad-hoc app.
-Recreate it from the signed, stapled bundle (do not re-run `bundle.sh`, which
-would replace the app):
+## Verify a release
 
 ```bash
-rm -rf dist/dmg-staging
-mkdir -p dist/dmg-staging
-ditto dist/Shelfmark.app dist/dmg-staging/Shelfmark.app
-ln -s /Applications dist/dmg-staging/Applications
-hdiutil create -volname "Shelfmark" -srcfolder dist/dmg-staging -ov \
-  -format UDZO "dist/Shelfmark-<version>.dmg"
-rm -rf dist/dmg-staging
+shasum -a 256 -c SHA256SUMS
+lipo -archs /Volumes/Shelfmark/Shelfmark.app/Contents/MacOS/Shelfmark   # arm64 x86_64
+plutil -extract CFBundleShortVersionString raw /Volumes/Shelfmark/Shelfmark.app/Contents/Info.plist
+plutil -extract CFBundleVersion raw /Volumes/Shelfmark/Shelfmark.app/Contents/Info.plist
+codesign --verify --deep --strict --verbose=2 /Volumes/Shelfmark/Shelfmark.app
+xcrun stapler validate /Volumes/Shelfmark/Shelfmark.app
+spctl --assess --type open --context context:primary-signature -v Shelfmark-<version>.dmg
 ```
 
-There are no `--app-only` / `--dmg-only` flags yet; split them out before
-automating this flow.
+On a clean Mac, mount the DMG, drag the app to `/Applications`, and launch it.
+A signed, notarized, stapled build opens without a Gatekeeper dialog.
 
-## 6. Verify
+## Local builds
+
+`./scripts/bundle.sh` still builds the host architecture and ad-hoc signs; local
+builds are not notarized. The release workflow uses the script's composable
+modes:
 
 ```bash
-spctl -a -vvv -t install dist/Shelfmark.app
-hdiutil attach "dist/Shelfmark-<version>.dmg"
-# Launch Shelfmark from the mounted volume, then:
-hdiutil detach "/Volumes/Shelfmark"
-shasum -a 256 "dist/Shelfmark-<version>.dmg" > dist/SHA256SUMS
+# Build and sign only (SHELFMARK_SIGN_ID defaults to ad-hoc "-")
+SHELFMARK_BINARY=target/universal/shelfmark ./scripts/bundle.sh --app-only
+
+# Package the existing dist/Shelfmark.app; never builds or signs again
+./scripts/bundle.sh --dmg-only
 ```
 
-A clean machine with no Developer ID trust override is the useful check: the
-app should open without a Gatekeeper warning.
+`--dmg-only` deliberately never re-signs: re-signing after `stapler staple`
+would invalidate the ticket.
 
-## 7. Tag and publish
+## Recovering from a failed release
 
-Tag the commit that contains the version bump:
+If the workflow fails before publishing:
+
+1. Inspect the failed step with `gh run view <run-id> --log-failed`.
+2. Fix the cause on `main`.
+3. Delete the tag locally and remotely, then re-tag the fixed commit:
+
+   ```bash
+   git tag -d v0.3.0
+   git push origin :refs/tags/v0.3.0
+   git tag -a v0.3.0 -m "Shelfmark 0.3.0"
+   git push origin v0.3.0
+   ```
+
+If the GitHub Release was created but the artifact is wrong, delete it first:
 
 ```bash
-git tag -a v<version> -m "Shelfmark <version>"
-git push origin main
-git push origin v<version>
+gh release delete v0.3.0 --yes
 ```
 
-Create the GitHub release with the DMG and checksum:
+Never re-run a failed release workflow for the same tag: `GITHUB_RUN_NUMBER`
+changes, so the build number would no longer match the published artifact.
+Always cut a new tag (or delete and recreate the same tag from a fixed commit).
 
-```bash
-gh release create "v<version>" \
-  "dist/Shelfmark-<version>.dmg" dist/SHA256SUMS \
-  --title "Shelfmark <version>" --notes-from-tag
-```
+## Unsigned fallback
 
-## Automation
-
-A tag-driven release workflow is planned: build a universal binary, sign,
-notarize, staple, cut the DMG, publish checksums, and create the GitHub
-release from `v*` tags. Update this document when that workflow exists.
+Without Apple credentials the workflow publishes an unsigned DMG and adds a
+warning to the release notes. Do not describe that build as notarized, and do
+not claim Gatekeeper acceptance. Once the secrets are configured, cut a new tag
+to publish a signed build.
