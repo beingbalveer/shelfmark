@@ -21,8 +21,8 @@ mod status;
 use crate::links::{self, LinkError, is_markdown};
 use crate::platform;
 use crate::store::{
-    Library, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, Store, ThemePreference, ViewMode,
-    WindowRect, atomic_write, canonical_path, sidebar_max_width,
+    Library, MAX_FOLDER_DEPTH, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, Store, ThemePreference,
+    ViewMode, WindowRect, atomic_write, canonical_path, sidebar_max_width,
 };
 use crate::theme::ExtraColors;
 
@@ -86,6 +86,7 @@ actions!(
         PrevResult,
         CopyPreviewSelection,
         SelectAllPreview,
+        OpenLogs,
         QuitApp
     ]
 );
@@ -303,7 +304,9 @@ impl Shelfmark {
                 ticks = ticks.wrapping_add(1);
                 if this
                     .update_in(cx, |this, window, cx| {
-                        this.flush_session_if_due();
+                        if this.flush_session_if_due() {
+                            cx.notify();
+                        }
                         this.poll_sources(window, cx);
                         if check_disk {
                             this.poll_disk_changes(window, cx);
@@ -471,29 +474,32 @@ impl Shelfmark {
         self.session_save_due = Some(Instant::now() + SESSION_SAVE_DELAY);
     }
 
-    pub(crate) fn flush_session(&mut self) {
+    pub(crate) fn flush_session(&mut self) -> bool {
         if !self.session_dirty {
-            return;
+            return false;
         }
         self.session_dirty = false;
         self.session_save_due = None;
         if !self.store.session_writable() {
             // The file could not be parsed at load time; keep it as-is rather
             // than replacing it with the defaults used for this run.
-            return;
+            return false;
         }
         let result = self.store.save_session();
+        let failed = result.is_err();
         self.report_save(result, "session");
+        failed
     }
 
-    fn flush_session_if_due(&mut self) {
+    fn flush_session_if_due(&mut self) -> bool {
         if self.session_dirty
             && self
                 .session_save_due
                 .is_some_and(|due| Instant::now() >= due)
         {
-            self.flush_session();
+            return self.flush_session();
         }
+        false
     }
 
     /// Creates the tab's parsed preview state ahead of time. The state entity
@@ -610,6 +616,9 @@ impl Shelfmark {
         self.active = index;
         self.persist_session();
         self.status = None;
+        // Save last so a failure is not cleared by the successful-open status.
+        let result = self.store.save_library();
+        self.report_save(result, "library");
         cx.notify();
     }
 
@@ -1433,6 +1442,18 @@ impl Shelfmark {
         window.zoom_window();
     }
 
+    fn action_open_logs(&mut self, _: &OpenLogs, _: &mut Window, cx: &mut Context<Self>) {
+        let dir = crate::logging::log_dir();
+        if !dir.is_dir() {
+            self.set_status_error(format!("Logs are not available yet ({})", dir.display()));
+            cx.notify();
+            return;
+        }
+        if let Err(error) = std::process::Command::new("open").arg(&dir).spawn() {
+            self.set_status_error(format!("Could not open logs: {error}"));
+            cx.notify();
+        }
+    }
     fn action_next_result(&mut self, _: &NextResult, _: &mut Window, cx: &mut Context<Self>) {
         if self.switcher_visible {
             let count = self.switcher_items(cx).len();
@@ -1672,6 +1693,7 @@ impl Render for Shelfmark {
             .on_action(cx.listener(Self::action_show_all))
             .on_action(cx.listener(Self::action_minimize))
             .on_action(cx.listener(Self::action_zoom))
+            .on_action(cx.listener(Self::action_open_logs))
             .on_action(cx.listener(Self::action_next_result))
             .on_action(cx.listener(Self::action_prev_result))
             .on_action(cx.listener(Self::action_quit))

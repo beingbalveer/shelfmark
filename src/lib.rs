@@ -6,5 +6,6 @@
 
 pub mod fuzzy;
 pub mod links;
+pub mod logging;
 pub mod store;
 pub mod switcher;

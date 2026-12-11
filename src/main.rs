@@ -6,7 +6,7 @@ mod platform;
 mod theme;
 mod window;
 
-pub use shelfmark::{fuzzy, links, store, switcher};
+pub use shelfmark::{fuzzy, links, logging, store, switcher};
 
 use app::{
     CloseTab, Dismiss, HideApp, HideOthers, MinimizeWindow, NextResult, NextTab, OpenFile,
@@ -17,11 +17,13 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 fn main() {
+    // Install the panic hook and open the log before anything can fail.
+    logging::init();
+
     // Two copies would each hold their own library and save `library.json`
     // last-wins, so a second copy must never reach the store. Hold the guard
     // for the whole run: `app.run` does not return until the app quits.
     let _instance_lock = acquire_instance_lock();
-
     let app = application().with_assets(assets::Assets);
     app.on_open_urls(platform::enqueue_open_urls);
     app.run(|cx| {

@@ -80,8 +80,9 @@ impl Shelfmark {
             .collect();
 
         let mut folder_rows = Vec::new();
+        let mut visited = HashSet::new();
         for folder in self.store.library.root_folders() {
-            folder_rows.push(self.render_folder(folder.id, &duplicate_stems, cx));
+            folder_rows.push(self.render_folder(folder.id, &duplicate_stems, &mut visited, 0, cx));
         }
         let empty = root_files.is_empty() && folder_rows.is_empty();
 
@@ -395,8 +396,15 @@ impl Shelfmark {
         &self,
         folder_id: u64,
         duplicate_stems: &HashSet<String>,
+        visited: &mut HashSet<u64>,
+        depth: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Defensive guard: normalization repairs cycles and over-deep chains on
+        // load, but a cycle introduced after load must never hang rendering.
+        if depth >= MAX_FOLDER_DEPTH || !visited.insert(folder_id) {
+            return div().into_any_element();
+        }
         let theme = cx.theme().colors;
         let extra = crate::theme::extra(self.dark_mode);
         let Some(folder) = self
@@ -433,7 +441,7 @@ impl Shelfmark {
             rows.push(self.render_file_row(&file.path, Some(folder_id), duplicate_stems, cx));
         }
         for child in children {
-            rows.push(self.render_folder(child.id, duplicate_stems, cx));
+            rows.push(self.render_folder(child.id, duplicate_stems, visited, depth + 1, cx));
         }
 
         let header = div()
