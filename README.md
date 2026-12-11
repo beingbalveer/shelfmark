@@ -32,7 +32,7 @@ No WebView. No JavaScript runtime. Markdown is laid out and rendered natively wi
 - **Native Markdown preview** with headings, lists, tables, blockquotes, inline code, syntax-highlighted fenced code, links, task lists, and selectable text
 - **Zed-style chrome**: custom titlebar tabs, compact sidebar, status bar, and Light/Dark/System themes with a persisted toggle
 - **Settings dialog** (`⌘,`): System/Light/Dark appearance and 14/16/18 px reading sizes, persisted across launches
-- **Native macOS menu bar**: Shelfmark, File, Edit, View, Navigate, and Window menus with working shortcuts
+- **Native macOS menu bar**: Shelfmark (About, Settings), File (New, Open, Open Recent, Save, Save As, Close Tab), Edit, View, Navigate, Window, and Help menus with working shortcuts
 - **Large, readable type**: adjustable 14/16/18 px reading size and a 13 px monospace editor
 - **Tabs** with dirty indicators, close buttons, middle-click close, context menus, horizontal overflow scrolling, `⌘[` / `⌘]`, and `⌘1`–`⌘9` navigation
 - **Virtual folders**:
@@ -100,6 +100,8 @@ Local builds are ad-hoc signed with hardened runtime. They are not notarized; fo
 | Shortcut | Action |
 | --- | --- |
 | `⌘O` | Open Markdown files |
+| `⌘N` | New untitled document |
+| `⇧⌘S` | Save As |
 | `⌘P` / `⌘K` | Quick Switcher |
 | `⌘,` | Settings |
 | `⌘E` | Toggle Preview / Edit |
@@ -121,7 +123,7 @@ Local builds are ad-hoc signed with hardened runtime. They are not notarized; fo
 ```
 ~/Library/Application Support/Shelfmark/
 ├── library.json   # folders, tracked files, multi-folder membership
-├── session.json   # open tabs, active tab, modes, window frame
+├── session.json   # open tabs, active tab, modes, window frame, recent documents
 └── settings.json  # persisted theme preference and reading size
 ```
 

@@ -4,7 +4,6 @@ use gpui_kit::component::{
     ActiveTheme, Icon, IconName, InteractiveElementExt, Selectable, Sizable, StyledExt,
 };
 use gpui_kit::prelude::FluentBuilder;
-use std::path::Path;
 
 use super::*;
 use crate::store::ViewMode;
@@ -94,7 +93,7 @@ impl Shelfmark {
                             .text_size(px(12.5))
                             .font_medium()
                             .truncate()
-                            .child(self.tab_label(&doc.path)),
+                            .child(self.tab_label(doc)),
                     )
                     .when(dirty, |this| {
                         this.child(
@@ -311,7 +310,11 @@ impl Shelfmark {
             .child(right_actions)
     }
 
-    fn tab_label(&self, path: &Path) -> String {
+    fn tab_label(&self, doc: &Document) -> String {
+        if doc.untitled {
+            return doc.title.to_string();
+        }
+        let path = &doc.path;
         let stem = path.file_stem().and_then(|value| value.to_str());
         let duplicates = stem
             .map(|stem| {

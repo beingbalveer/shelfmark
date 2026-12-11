@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::base::input::Escape;
+use gpui_kit::base::input::{
+    Copy as InputCopy, Cut as InputCut, Paste as InputPaste, Redo as InputRedo,
+    SelectAll as InputSelectAll, Undo as InputUndo,
+};
 use gpui_kit::base::text::TextViewState;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{EditorState, InputEvent, InputState};
@@ -20,8 +24,8 @@ mod status;
 
 use crate::platform;
 use crate::store::{
-    Library, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, Store, ThemePreference, ViewMode,
-    WindowRect, canonical_path, sidebar_max_width,
+    Library, RECENT_LIMIT, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, Store, ThemePreference,
+    ViewMode, WindowRect, canonical_path, note_recent, sidebar_max_width,
 };
 use crate::theme::ExtraColors;
 
@@ -62,10 +66,18 @@ pub struct RemoveFromFolder {
     pub folder_id: u64,
 }
 
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = shelfmark, no_json)]
+pub struct OpenRecent {
+    pub path: PathBuf,
+}
+
 actions!(
     shelfmark,
     [
         OpenFile,
+        NewFile,
+        SaveAs,
         ShowSwitcher,
         ToggleMode,
         SaveFile,
@@ -81,7 +93,17 @@ actions!(
         ShowAll,
         MinimizeWindow,
         ZoomWindow,
-        MenuEdit,
+        ShowAbout,
+        ShowDocumentation,
+        ShowKeyboardShortcuts,
+        ReportIssue,
+        OpenRecentClear,
+        EditUndo,
+        EditRedo,
+        EditCut,
+        EditCopy,
+        EditPaste,
+        EditSelectAll,
         NextResult,
         PrevResult,
         CopyPreviewSelection,
@@ -93,6 +115,9 @@ actions!(
 struct Document {
     path: PathBuf,
     title: SharedString,
+    /// A draft that has never been written to disk. Its path is a synthetic
+    /// identity, so it is skipped by persistence, disk polling, and the library.
+    untitled: bool,
     content: String,
     /// Citation-transformed Markdown handed to the preview text view.
     preview: SharedString,
@@ -165,9 +190,13 @@ pub struct Shelfmark {
     status_is_error: bool,
     pending_close: Option<PathBuf>,
     pending_quit: bool,
+    show_about: bool,
 
     session_dirty: bool,
     session_save_due: Option<Instant>,
+
+    /// Menu bar state last installed, so unchanged state does not rebuild it.
+    installed_menu: crate::menu::MenuState,
 
     live_reload_task: Task<()>,
 }
@@ -175,6 +204,11 @@ pub struct Shelfmark {
 /// Delay before a queued session write runs. Keeping it off the tab-switch
 /// path means the write lands once the UI has settled.
 const SESSION_SAVE_DELAY: Duration = Duration::from_millis(350);
+
+const DOCUMENTATION_URL: &str = "https://github.com/beingbalveer/shelfmark#readme";
+const SHORTCUTS_URL: &str = "https://github.com/beingbalveer/shelfmark#keyboard-shortcuts";
+const REPOSITORY_URL: &str = "https://github.com/beingbalveer/shelfmark";
+const ISSUES_URL: &str = "https://github.com/beingbalveer/shelfmark/issues/new";
 
 impl Shelfmark {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -268,8 +302,10 @@ impl Shelfmark {
             status_is_error: false,
             pending_close: None,
             pending_quit: false,
+            show_about: false,
             session_dirty: false,
             session_save_due: None,
+            installed_menu: crate::menu::MenuState::default(),
             live_reload_task: Task::ready(()),
         };
 
@@ -352,6 +388,7 @@ impl Shelfmark {
             restored.push(Document {
                 path: path.clone(),
                 title: title.into(),
+                untitled: false,
                 content: content.clone(),
                 preview,
                 preview_state: None,
@@ -374,7 +411,7 @@ impl Shelfmark {
             .session
             .active
             .min(self.docs.len().saturating_sub(1));
-        self.persist_session();
+        self.persist_session(cx);
 
         for index in 0..self.docs.len() {
             if !self.docs[index].missing {
@@ -385,14 +422,63 @@ impl Shelfmark {
             }
         }
 
+        // Editors attached above decide whether the Edit menu is usable.
+        self.rebuild_menus(cx);
         cx.notify();
     }
 
-    fn persist_session(&mut self) {
-        self.store.session.files = self.docs.iter().map(|doc| doc.path.clone()).collect();
-        self.store.session.modes = self.docs.iter().map(|doc| doc.mode).collect();
-        self.store.session.active = self.active;
+    /// Writes the tab list to the session, skipping untitled drafts. `active`
+    /// is remapped onto the persisted (non-draft) tabs.
+    fn persist_session(&mut self, cx: &mut Context<Self>) {
+        let saved: Vec<usize> = self
+            .docs
+            .iter()
+            .enumerate()
+            .filter(|(_, doc)| !doc.untitled)
+            .map(|(index, _)| index)
+            .collect();
+        self.store.session.files = saved
+            .iter()
+            .map(|&index| self.docs[index].path.clone())
+            .collect();
+        self.store.session.modes = saved.iter().map(|&index| self.docs[index].mode).collect();
+        self.store.session.active = saved
+            .iter()
+            .position(|&index| index == self.active)
+            .or_else(|| saved.iter().rposition(|&index| index < self.active))
+            .unwrap_or(0);
         self.queue_session_save();
+        self.rebuild_menus(cx);
+    }
+
+    /// The menu bar's current view of the app. Missing recent files are
+    /// filtered here so a deleted document disappears on the next rebuild.
+    fn current_menu_state(&self) -> crate::menu::MenuState {
+        let mut recent: Vec<PathBuf> = self
+            .store
+            .session
+            .recent
+            .iter()
+            .filter(|path| path.exists())
+            .cloned()
+            .collect();
+        recent.truncate(RECENT_LIMIT);
+        crate::menu::MenuState {
+            recent,
+            has_document: self.active_doc().is_some(),
+            editing: self.active_doc().is_some_and(|doc| doc.editor.is_some()),
+            tab_count: self.docs.len(),
+        }
+    }
+
+    /// Reinstalls the native menu bar when the state it renders has changed.
+    fn rebuild_menus(&mut self, cx: &mut Context<Self>) {
+        let state = self.current_menu_state();
+        if state == self.installed_menu {
+            return;
+        }
+        self.installed_menu = state.clone();
+        crate::menu::install(cx, &state);
     }
 
     fn queue_session_save(&mut self) {
@@ -478,15 +564,18 @@ impl Shelfmark {
         for path in paths.into_iter().filter(|path| is_markdown(path)) {
             self.open_path(path, window, cx);
         }
-        self.persist_session();
+        self.persist_session(cx);
         cx.notify();
     }
 
     fn open_path(&mut self, path: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
         let path = canonical_path(&path);
         if let Some(index) = self.docs.iter().position(|doc| doc.path == path) {
+            if !self.docs[index].untitled {
+                note_recent(&mut self.store.session.recent, &path);
+            }
             self.active = index;
-            self.persist_session();
+            self.persist_session(cx);
             cx.notify();
             return;
         }
@@ -509,10 +598,12 @@ impl Shelfmark {
 
         self.store.library.ensure_file(&path);
         self.store.save_library();
+        note_recent(&mut self.store.session.recent, &path);
 
         self.docs.push(Document {
             path,
             title: title.into(),
+            untitled: false,
             content: content.clone(),
             preview,
             preview_state: None,
@@ -530,7 +621,7 @@ impl Shelfmark {
         let index = self.docs.len() - 1;
         self.ensure_preview_state(index, cx);
         self.active = index;
-        self.persist_session();
+        self.persist_session(cx);
         self.status = None;
         cx.notify();
     }
@@ -541,7 +632,7 @@ impl Shelfmark {
         }
         self.docs.remove(index);
         self.active = active_after_removal(self.active, index, self.docs.len());
-        self.persist_session();
+        self.persist_session(cx);
         platform::set_unsaved(self.docs.iter().any(|doc| doc.is_dirty()));
         cx.notify();
     }
@@ -574,7 +665,7 @@ impl Shelfmark {
     fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.docs.len() && index != self.active {
             self.active = index;
-            self.persist_session();
+            self.persist_session(cx);
             cx.notify();
         }
     }
@@ -585,7 +676,6 @@ impl Shelfmark {
         if index >= self.docs.len() || self.docs[index].editor.is_some() {
             return;
         }
-        let path = self.docs[index].path.clone();
         let content = self.docs[index].content.clone();
 
         let editor = cx.new(|cx| {
@@ -596,11 +686,17 @@ impl Shelfmark {
                 .folding(false)
         });
 
+        // Find the tab by editor identity, not path: Save As and Locate both
+        // re-point a tab's path without rebuilding its editor.
         let subscription =
             cx.subscribe_in(&editor, window, move |this, editor, event, _window, cx| {
                 if matches!(event, InputEvent::Change) {
                     let value = editor.read(cx).value().to_string();
-                    if let Some(index) = this.docs.iter().position(|doc| doc.path == path) {
+                    if let Some(index) = this
+                        .docs
+                        .iter()
+                        .position(|doc| doc.editor.as_ref() == Some(editor))
+                    {
                         this.docs[index].content = value;
                         this.refresh_doc_preview(index, cx);
                     }
@@ -652,7 +748,7 @@ impl Shelfmark {
                 self.refresh_doc_preview(index, cx);
             }
         }
-        self.persist_session();
+        self.persist_session(cx);
         cx.notify();
     }
 
@@ -660,7 +756,46 @@ impl Shelfmark {
         self.save_at(self.active, cx);
     }
 
+    /// Creates an empty draft tab in Edit mode. The draft lives only in memory
+    /// until `Save` asks for a destination through Save As.
+    fn new_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let number = next_untitled_number(&self.docs);
+        let title = format!("Untitled {number}");
+        let path = std::env::temp_dir().join(format!("{title}.md"));
+        let preview = content::preview_markdown_with_citations("");
+        self.docs.push(Document {
+            path,
+            title: title.clone().into(),
+            untitled: true,
+            content: String::new(),
+            preview,
+            preview_state: None,
+            preview_revision: 0,
+            preview_state_revision: 0,
+            preview_scroll: ScrollHandle::new(),
+            saved_content: String::new(),
+            mode: ViewMode::Edit,
+            editor: None,
+            editor_subscription: None,
+            modified: None,
+            external_change: false,
+            missing: false,
+        });
+        let index = self.docs.len() - 1;
+        self.attach_editor(index, window, cx);
+        self.ensure_preview_state(index, cx);
+        self.active = index;
+        self.persist_session(cx);
+        if let Some(editor) = self.docs[index].editor.clone() {
+            editor.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
     fn save_at(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        if self.docs.get(index).is_some_and(|doc| doc.untitled) {
+            return self.save_as_at(index, cx);
+        }
         let Some(doc) = self.docs.get_mut(index) else {
             return false;
         };
@@ -675,12 +810,14 @@ impl Shelfmark {
                 doc.modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
                 doc.external_change = false;
                 doc.missing = false;
+                note_recent(&mut self.store.session.recent, &path);
                 (true, format!("Saved {title}"))
             }
             Err(error) => (false, format!("Could not save {}: {error}", path.display())),
         };
         if saved {
             self.set_status(message);
+            self.persist_session(cx);
         } else {
             self.set_status_error(message);
         }
@@ -688,6 +825,79 @@ impl Shelfmark {
         platform::set_unsaved(unsaved);
         cx.notify();
         saved
+    }
+
+    /// Writes the active buffer to a user-chosen path and re-points the tab.
+    /// Used for both Save As and the first Save of an untitled draft.
+    fn save_as_at(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let (content, title, suggested) = {
+            let Some(doc) = self.docs.get_mut(index) else {
+                return false;
+            };
+            if let Some(editor) = &doc.editor {
+                doc.content = editor.read(cx).value().to_string();
+            }
+            let suggested = if doc.untitled {
+                format!("{}.md", doc.title)
+            } else {
+                doc.path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| format!("{}.md", doc.title))
+            };
+            (doc.content.clone(), doc.title.to_string(), suggested)
+        };
+        let Some(chosen) = rfd::FileDialog::new()
+            .add_filter("Markdown", &["md", "markdown", "mdown", "mkd"])
+            .set_file_name(suggested)
+            .set_title(format!("Save {title} As"))
+            .save_file()
+        else {
+            return false;
+        };
+
+        let target = save_target(&chosen);
+        if let Some(other) = self
+            .docs
+            .iter()
+            .enumerate()
+            .find(|(other_index, doc)| *other_index != index && doc.path == target)
+        {
+            self.set_status_error(format!("{} is already open in another tab", other.1.title));
+            cx.notify();
+            return false;
+        }
+        if let Err(error) = write_atomic(&target, content.as_bytes()) {
+            self.set_status_error(format!("Could not save {}: {error}", target.display()));
+            cx.notify();
+            return false;
+        }
+
+        let target = canonical_path(&target);
+        let title = target
+            .file_stem()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Untitled".to_string());
+        self.store.library.ensure_file(&target);
+        self.store.save_library();
+        note_recent(&mut self.store.session.recent, &target);
+        if let Some(doc) = self.docs.get_mut(index) {
+            doc.path = target;
+            doc.title = title.clone().into();
+            doc.untitled = false;
+            doc.saved_content = content;
+            doc.modified = fs::metadata(&doc.path)
+                .and_then(|meta| meta.modified())
+                .ok();
+            doc.external_change = false;
+            doc.missing = false;
+        }
+        self.refresh_doc_preview(index, cx);
+        self.persist_session(cx);
+        self.set_status(format!("Saved {title}"));
+        platform::set_unsaved(self.docs.iter().any(|doc| doc.is_dirty()));
+        cx.notify();
+        true
     }
 
     fn persist_window_rect(&mut self, window: &Window) {
@@ -810,6 +1020,9 @@ impl Shelfmark {
         let mut preview_changed = Vec::new();
         let mut present_again = Vec::new();
         for (index, doc) in self.docs.iter_mut().enumerate() {
+            if doc.untitled {
+                continue;
+            }
             let metadata = fs::metadata(&doc.path);
             let modified = metadata.as_ref().ok().and_then(|m| m.modified().ok());
             if metadata.is_err() {
@@ -1088,7 +1301,7 @@ impl Shelfmark {
         }
         self.refresh_doc_preview(index, cx);
         self.ensure_preview_state(index, cx);
-        self.persist_session();
+        self.persist_session(cx);
         self.set_status(format!("Located {title}"));
         window.refresh();
         cx.notify();
@@ -1131,6 +1344,67 @@ impl Shelfmark {
             return;
         };
         self.open_paths(paths, window, cx);
+    }
+
+    fn action_new(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_document(window, cx);
+    }
+
+    fn action_open_recent(
+        &mut self,
+        action: &OpenRecent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if action.path.exists() {
+            self.open_path(action.path.clone(), window, cx);
+            return;
+        }
+        self.store
+            .session
+            .recent
+            .retain(|entry| entry != &action.path);
+        self.queue_session_save();
+        self.rebuild_menus(cx);
+        self.set_status_error(format!("{} no longer exists", action.path.display()));
+        cx.notify();
+    }
+
+    fn action_clear_recent(&mut self, _: &OpenRecentClear, _: &mut Window, cx: &mut Context<Self>) {
+        if self.store.session.recent.is_empty() {
+            return;
+        }
+        self.store.session.recent.clear();
+        self.queue_session_save();
+        self.rebuild_menus(cx);
+        cx.notify();
+    }
+
+    fn action_show_about(&mut self, _: &ShowAbout, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_about = true;
+        cx.notify();
+    }
+
+    fn action_show_documentation(
+        &mut self,
+        _: &ShowDocumentation,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.open_url(DOCUMENTATION_URL);
+    }
+
+    fn action_show_shortcuts(
+        &mut self,
+        _: &ShowKeyboardShortcuts,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.open_url(SHORTCUTS_URL);
+    }
+
+    fn action_report_issue(&mut self, _: &ReportIssue, _: &mut Window, cx: &mut Context<Self>) {
+        cx.open_url(ISSUES_URL);
     }
 
     fn action_switcher(&mut self, _: &ShowSwitcher, window: &mut Window, cx: &mut Context<Self>) {
@@ -1176,6 +1450,12 @@ impl Shelfmark {
         self.save_active(cx);
     }
 
+    fn action_save_as(&mut self, _: &SaveAs, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.docs.is_empty() {
+            self.save_as_at(self.active, cx);
+        }
+    }
+
     fn action_close(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
         if !self.docs.is_empty() {
             self.request_close(self.active, cx);
@@ -1185,7 +1465,7 @@ impl Shelfmark {
     fn action_next(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
         if self.docs.len() > 1 {
             self.active = (self.active + 1) % self.docs.len();
-            self.persist_session();
+            self.persist_session(cx);
             cx.notify();
         }
     }
@@ -1193,7 +1473,7 @@ impl Shelfmark {
     fn action_prev(&mut self, _: &PreviousTab, _: &mut Window, cx: &mut Context<Self>) {
         if self.docs.len() > 1 {
             self.active = (self.active + self.docs.len() - 1) % self.docs.len();
-            self.persist_session();
+            self.persist_session(cx);
             cx.notify();
         }
     }
@@ -1207,6 +1487,10 @@ impl Shelfmark {
                 .contains_focused(window, cx)
         {
             self.cancel_inline_folder(window, cx);
+        } else if self.show_about {
+            self.show_about = false;
+            self.focus_handle.focus(window, cx);
+            cx.notify();
         } else if self.show_settings {
             self.show_settings = false;
             self.focus_handle.focus(window, cx);
@@ -1282,12 +1566,14 @@ impl Shelfmark {
             .iter()
             .position(|doc| doc.path == keep)
             .unwrap_or(0);
-        self.persist_session();
+        self.persist_session(cx);
         cx.notify();
     }
 
     fn action_reveal_tab(&mut self, action: &RevealTab, _: &mut Window, _: &mut Context<Self>) {
-        if let Some(doc) = self.docs.get(action.index) {
+        if let Some(doc) = self.docs.get(action.index)
+            && !doc.untitled
+        {
             let _ = std::process::Command::new("open")
                 .arg("-R")
                 .arg(&doc.path)
@@ -1321,7 +1607,7 @@ impl Shelfmark {
         if self.active >= self.docs.len() {
             self.active = self.docs.len().saturating_sub(1);
         }
-        self.persist_session();
+        self.persist_session(cx);
         cx.notify();
     }
 
@@ -1354,7 +1640,50 @@ impl Shelfmark {
         window.zoom_window();
     }
 
-    fn action_menu_edit(&mut self, _: &MenuEdit, _: &mut Window, _: &mut Context<Self>) {}
+    /// Routes a standard editing action to the focused editor. The native menu
+    /// selectors all dispatch to the action stored on the item, so without this
+    /// bridge the Edit menu is a no-op.
+    fn dispatch_editor_action(
+        &mut self,
+        action: Box<dyn Action>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.active_doc().and_then(|doc| doc.editor.clone()) else {
+            return;
+        };
+        editor.read(cx).focus_handle(cx).focus(window, cx);
+        window.dispatch_action(action, cx);
+    }
+
+    fn action_edit_undo(&mut self, _: &EditUndo, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_editor_action(Box::new(InputUndo), window, cx);
+    }
+
+    fn action_edit_redo(&mut self, _: &EditRedo, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_editor_action(Box::new(InputRedo), window, cx);
+    }
+
+    fn action_edit_cut(&mut self, _: &EditCut, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_editor_action(Box::new(InputCut), window, cx);
+    }
+
+    fn action_edit_copy(&mut self, _: &EditCopy, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_editor_action(Box::new(InputCopy), window, cx);
+    }
+
+    fn action_edit_paste(&mut self, _: &EditPaste, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_editor_action(Box::new(InputPaste), window, cx);
+    }
+
+    fn action_edit_select_all(
+        &mut self,
+        _: &EditSelectAll,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_editor_action(Box::new(InputSelectAll), window, cx);
+    }
 
     fn action_next_result(&mut self, _: &NextResult, _: &mut Window, cx: &mut Context<Self>) {
         if self.switcher_visible {
@@ -1428,6 +1757,18 @@ fn icon_button(
         .icon(Icon::new(icon))
 }
 
+/// Resolves a Save As destination. The parent directory is canonicalized (it
+/// exists) so a symlinked folder cannot bypass the duplicate-tab check, while
+/// the file name is left alone because the file may not exist yet.
+fn save_target(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            canonical_path(parent).join(name)
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
 fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
@@ -1468,6 +1809,21 @@ fn active_after_removal(active: usize, removed: usize, remaining: usize) -> usiz
         active - 1
     } else {
         active.min(remaining - 1)
+    }
+}
+
+/// Picks the next free `Untitled N` name among open draft tabs.
+fn next_untitled_number(docs: &[Document]) -> usize {
+    let mut number = docs.len() + 1;
+    loop {
+        let title = format!("Untitled {number}");
+        if !docs
+            .iter()
+            .any(|doc| doc.untitled && doc.title.as_ref() == title.as_str())
+        {
+            return number;
+        }
+        number += 1;
     }
 }
 
@@ -1563,6 +1919,9 @@ impl Render for Shelfmark {
             self.persist_sidebar_width();
         }
         let theme = cx.theme().colors;
+        let has_document = !self.docs.is_empty();
+        let can_switch_tabs = self.docs.len() > 1;
+        let has_editor = self.active_doc().is_some_and(|doc| doc.editor.is_some());
         let drag_state =
             window.use_state(cx, |_, _| header::HeaderDragState { should_move: false });
 
@@ -1603,6 +1962,9 @@ impl Render for Shelfmark {
             .when(self.show_settings, |this| {
                 this.child(self.render_settings_dialog(cx))
             })
+            .when(self.show_about, |this| {
+                this.child(self.render_about_dialog(cx))
+            })
             .when(self.pending_quit, |this| {
                 this.child(self.render_quit_dialog(cx))
             })
@@ -1610,14 +1972,16 @@ impl Render for Shelfmark {
                 this.child(self.render_close_dialog(cx))
             })
             .on_action(cx.listener(Self::action_open))
+            .on_action(cx.listener(Self::action_new))
+            .on_action(cx.listener(Self::action_open_recent))
+            .on_action(cx.listener(Self::action_clear_recent))
+            .on_action(cx.listener(Self::action_show_about))
+            .on_action(cx.listener(Self::action_show_documentation))
+            .on_action(cx.listener(Self::action_show_shortcuts))
+            .on_action(cx.listener(Self::action_report_issue))
             .on_action(cx.listener(Self::action_switcher))
-            .on_action(cx.listener(Self::action_toggle))
             .on_action(cx.listener(Self::action_copy_preview_selection))
             .on_action(cx.listener(Self::action_select_all_preview))
-            .on_action(cx.listener(Self::action_save))
-            .on_action(cx.listener(Self::action_close))
-            .on_action(cx.listener(Self::action_next))
-            .on_action(cx.listener(Self::action_prev))
             .on_action(cx.listener(Self::action_dismiss))
             .on_action(cx.listener(Self::action_input_escape))
             .on_action(cx.listener(Self::action_toggle_theme))
@@ -1634,10 +1998,30 @@ impl Render for Shelfmark {
             .on_action(cx.listener(Self::action_show_all))
             .on_action(cx.listener(Self::action_minimize))
             .on_action(cx.listener(Self::action_zoom))
-            .on_action(cx.listener(Self::action_menu_edit))
             .on_action(cx.listener(Self::action_next_result))
             .on_action(cx.listener(Self::action_prev_result))
             .on_action(cx.listener(Self::action_quit))
+            // Menu items are enabled by whether their action is registered on
+            // the dispatch path, so document and editor actions only exist
+            // while they have something to act on.
+            .when(has_document, |this| {
+                this.on_action(cx.listener(Self::action_save))
+                    .on_action(cx.listener(Self::action_save_as))
+                    .on_action(cx.listener(Self::action_close))
+                    .on_action(cx.listener(Self::action_toggle))
+            })
+            .when(can_switch_tabs, |this| {
+                this.on_action(cx.listener(Self::action_next))
+                    .on_action(cx.listener(Self::action_prev))
+            })
+            .when(has_editor, |this| {
+                this.on_action(cx.listener(Self::action_edit_undo))
+                    .on_action(cx.listener(Self::action_edit_redo))
+                    .on_action(cx.listener(Self::action_edit_cut))
+                    .on_action(cx.listener(Self::action_edit_copy))
+                    .on_action(cx.listener(Self::action_edit_paste))
+                    .on_action(cx.listener(Self::action_edit_select_all))
+            })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.open_paths(paths.paths().to_vec(), window, cx);
             }))

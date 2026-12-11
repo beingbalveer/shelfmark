@@ -10,9 +10,15 @@ impl Shelfmark {
         let extra = crate::theme::extra(self.dark_mode);
         let doc = self.active_doc();
         let path = doc
-            .map(|doc| display_path(&doc.path))
+            .map(|doc| {
+                if doc.untitled {
+                    format!("{} · not saved", doc.title)
+                } else {
+                    display_path(&doc.path)
+                }
+            })
             .unwrap_or_else(|| "No file open".to_string());
-        let active_path = doc.map(|doc| doc.path.clone());
+        let active_path = doc.filter(|doc| !doc.untitled).map(|doc| doc.path.clone());
         let words = doc
             .map(|doc| doc.content.split_whitespace().count())
             .unwrap_or(0);
