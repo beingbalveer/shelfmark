@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- In-document find (`⌘F`) with match counts, wrap-around next/previous (`⌘G` / `⇧⌘G`), and `esc` to return focus, in Preview and Edit.
+- Heading outline (`⌘⇧O`) built from ATX and Setext headings, ignoring fenced and indented code, with click and keyboard jumps in both modes.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

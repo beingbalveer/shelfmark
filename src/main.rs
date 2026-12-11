@@ -1,14 +1,17 @@
 mod app;
+mod find;
 mod fuzzy;
 mod logo;
+mod markdown;
 mod menu;
 mod platform;
 mod store;
 mod theme;
 
 use app::{
-    CloseTab, Dismiss, HideApp, HideOthers, MinimizeWindow, NextResult, NextTab, OpenFile,
-    PrevResult, PreviousTab, QuitApp, SaveFile, Shelfmark, ShowSettings, ShowSwitcher, SwitchToTab,
+    CloseTab, Dismiss, FindNext, FindPrevious, HideApp, HideOthers, MinimizeWindow, NextResult,
+    NextTab, OpenFile, OutlineActivate, OutlineNext, OutlinePrevious, PrevResult, PreviousTab,
+    QuitApp, SaveFile, Shelfmark, ShowFind, ShowOutline, ShowSettings, ShowSwitcher, SwitchToTab,
     ToggleMode, ToggleSidebar, ToggleTheme,
 };
 use gpui_kit::component::TitleBar;
@@ -40,6 +43,10 @@ fn main() {
             KeyBinding::new("cmd-p", ShowSwitcher, None),
             KeyBinding::new("cmd-k", ShowSwitcher, None),
             KeyBinding::new("cmd-e", ToggleMode, None),
+            KeyBinding::new("cmd-f", ShowFind, None),
+            KeyBinding::new("cmd-g", FindNext, None),
+            KeyBinding::new("cmd-shift-g", FindPrevious, None),
+            KeyBinding::new("cmd-shift-o", ShowOutline, None),
             KeyBinding::new("cmd-s", SaveFile, None),
             KeyBinding::new("cmd-w", CloseTab, None),
             KeyBinding::new("cmd-]", NextTab, None),
@@ -48,6 +55,9 @@ fn main() {
             KeyBinding::new("ctrl-p", PrevResult, None),
             KeyBinding::new("down", NextResult, Some("QuickSwitcher")),
             KeyBinding::new("up", PrevResult, Some("QuickSwitcher")),
+            KeyBinding::new("down", OutlineNext, Some("Outline")),
+            KeyBinding::new("up", OutlinePrevious, Some("Outline")),
+            KeyBinding::new("enter", OutlineActivate, Some("Outline")),
             KeyBinding::new("cmd-shift-l", ToggleTheme, None),
             KeyBinding::new("cmd-,", ShowSettings, None),
             KeyBinding::new("cmd-\\", ToggleSidebar, None),

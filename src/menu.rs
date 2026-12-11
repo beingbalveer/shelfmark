@@ -1,7 +1,7 @@
 use crate::app::{
-    CloseTab, HideApp, HideOthers, MenuEdit, MinimizeWindow, NextTab, OpenFile, PreviousTab,
-    QuitApp, SaveFile, ShowAll, ShowSettings, ShowSwitcher, SwitchToTab, ToggleMode, ToggleSidebar,
-    ToggleTheme, ZoomWindow,
+    CloseTab, FindNext, FindPrevious, HideApp, HideOthers, MenuEdit, MinimizeWindow, NextTab,
+    OpenFile, PreviousTab, QuitApp, SaveFile, ShowAll, ShowFind, ShowOutline, ShowSettings,
+    ShowSwitcher, SwitchToTab, ToggleMode, ToggleSidebar, ToggleTheme, ZoomWindow,
 };
 use gpui_kit::*;
 
@@ -36,10 +36,15 @@ pub fn install(cx: &mut App) {
             MenuItem::os_action("Copy", MenuEdit, OsAction::Copy),
             MenuItem::os_action("Paste", MenuEdit, OsAction::Paste),
             MenuItem::os_action("Select All", MenuEdit, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find…", ShowFind),
+            MenuItem::action("Find Next", FindNext),
+            MenuItem::action("Find Previous", FindPrevious),
         ]),
         Menu::new("View").items(vec![
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::action("Toggle Preview / Edit", ToggleMode),
+            MenuItem::action("Outline", ShowOutline),
             MenuItem::action("Toggle Theme", ToggleTheme),
         ]),
         Menu::new("Navigate").items(vec![

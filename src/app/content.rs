@@ -373,6 +373,11 @@ impl Shelfmark {
                         doc.preview.clone(),
                     ),
                 };
+                // The preview lives in an ordinary scrolling div, so
+                // `TextViewState::reveal_range` has no scroll container of its
+                // own to move; forward the revealed line's bounds to the
+                // article's scroll handle. Find and outline jumps rely on it.
+                let reveal_scroll = doc.preview_scroll.clone();
 
                 let action_bg = extra.surface_low;
                 let action_fg = extra.on_surface_variant;
@@ -401,6 +406,16 @@ impl Shelfmark {
                             .child(self.render_article_header(doc, cx))
                             .child(
                                 preview
+                                    .on_reveal(move |line, _window, _cx| {
+                                        let viewport = reveal_scroll.bounds();
+                                        let mut offset = reveal_scroll.offset();
+                                        if line.bottom() > viewport.bottom() {
+                                            offset.y -= line.bottom() - viewport.bottom();
+                                        } else if line.top() < viewport.top() {
+                                            offset.y += viewport.top() - line.top();
+                                        }
+                                        reveal_scroll.set_offset(offset);
+                                    })
                                     .style(text_style)
                                     .text_size(px(self.font_size))
                                     .line_height(relative(1.65))
