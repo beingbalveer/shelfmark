@@ -1,7 +1,15 @@
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Current on-disk schema version for every file Shelfmark writes. Files
+/// without a `version` field predate versioning and load as version `0`.
+pub const SCHEMA_VERSION: u32 = 1;
 
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 240.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 220.0;
@@ -24,6 +32,8 @@ pub enum ThemePreference {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub version: u32,
     pub theme: ThemePreference,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
@@ -65,6 +75,7 @@ pub fn sidebar_max_width(window_width: f32) -> f32 {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            version: SCHEMA_VERSION,
             theme: ThemePreference::System,
             font_size: default_font_size(),
             sidebar_width: default_sidebar_width(),
@@ -88,11 +99,24 @@ pub struct LibraryFile {
     pub folders: Vec<u64>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Library {
+    #[serde(default)]
+    pub version: u32,
     pub next_id: u64,
     pub folders: Vec<Folder>,
     pub files: Vec<LibraryFile>,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Self {
+            version: SCHEMA_VERSION,
+            next_id: 0,
+            folders: Vec::new(),
+            files: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -103,12 +127,124 @@ pub struct WindowRect {
     pub height: f32,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
+    #[serde(default)]
+    pub version: u32,
     pub files: Vec<PathBuf>,
     pub active: usize,
     pub modes: Vec<ViewMode>,
     pub window: Option<WindowRect>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            version: SCHEMA_VERSION,
+            files: Vec::new(),
+            active: 0,
+            modes: Vec::new(),
+            window: None,
+        }
+    }
+}
+
+/// A persisted file that records the schema version it was written with.
+trait SchemaVersioned {
+    fn schema_version(&self) -> u32;
+    fn set_schema_version(&mut self, version: u32);
+}
+
+impl SchemaVersioned for Library {
+    fn schema_version(&self) -> u32 {
+        self.version
+    }
+
+    fn set_schema_version(&mut self, version: u32) {
+        self.version = version;
+    }
+}
+
+impl SchemaVersioned for Session {
+    fn schema_version(&self) -> u32 {
+        self.version
+    }
+
+    fn set_schema_version(&mut self, version: u32) {
+        self.version = version;
+    }
+}
+
+impl SchemaVersioned for Settings {
+    fn schema_version(&self) -> u32 {
+        self.version
+    }
+
+    fn set_schema_version(&mut self, version: u32) {
+        self.version = version;
+    }
+}
+
+/// Single migration entry point for every versioned file. Version `0` predates
+/// the `version` field; the on-disk shape did not change for v1, so it upgrades
+/// in place. A newer file is rejected rather than guessed at.
+fn migrate<T: SchemaVersioned>(value: &mut T) -> Result<(), String> {
+    let version = value.schema_version();
+    if version > SCHEMA_VERSION {
+        return Err(format!(
+            "schema version {version} is newer than supported version {SCHEMA_VERSION}"
+        ));
+    }
+    value.set_schema_version(SCHEMA_VERSION);
+    Ok(())
+}
+
+/// Outcome of reading one versioned file. `Corrupt` means the file exists but
+/// could not be read or parsed, so its bytes must be left untouched.
+enum FileLoad<T> {
+    Loaded(T),
+    Missing,
+    Corrupt { path: PathBuf, error: String },
+}
+
+fn load_versioned<T: DeserializeOwned + SchemaVersioned>(path: &Path) -> FileLoad<T> {
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return FileLoad::Missing,
+        Err(error) => {
+            return FileLoad::Corrupt {
+                path: path.to_path_buf(),
+                error: error.to_string(),
+            };
+        }
+    };
+    match serde_json::from_slice::<T>(&data) {
+        Ok(mut value) => match migrate(&mut value) {
+            Ok(()) => FileLoad::Loaded(value),
+            Err(error) => FileLoad::Corrupt {
+                path: path.to_path_buf(),
+                error,
+            },
+        },
+        Err(error) => FileLoad::Corrupt {
+            path: path.to_path_buf(),
+            error: error.to_string(),
+        },
+    }
+}
+
+/// What happened when the library was loaded. `Corrupt` blocks library saves
+/// and drives the recovery banner; the other variants allow normal saving.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LibraryLoad {
+    #[default]
+    Loaded,
+    RecoveredFromBackup,
+    Corrupt {
+        path: PathBuf,
+        error: String,
+    },
+    Missing,
 }
 
 pub struct Store {
@@ -116,6 +252,11 @@ pub struct Store {
     pub session: Session,
     pub settings: Settings,
     pub dir: PathBuf,
+    pub library_load: LibraryLoad,
+    /// `Some` when the file on disk could not be parsed. Saves are refused so
+    /// the unreadable file is never replaced by defaults.
+    session_error: Option<String>,
+    settings_error: Option<String>,
 }
 
 impl Store {
@@ -126,21 +267,33 @@ impl Store {
     pub(crate) fn at(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&dir);
 
-        let mut library: Library = fs::read(dir.join("library.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
-        library.normalize_paths();
+        let (library, library_load) = match load_versioned::<Library>(&dir.join("library.json")) {
+            FileLoad::Loaded(mut library) => {
+                library.normalize_paths();
+                (library, LibraryLoad::Loaded)
+            }
+            FileLoad::Missing => {
+                let mut library = Library::default();
+                library.normalize_paths();
+                (library, LibraryLoad::Missing)
+            }
+            FileLoad::Corrupt { path, error } => {
+                (Library::default(), LibraryLoad::Corrupt { path, error })
+            }
+        };
 
-        let session = fs::read(dir.join("session.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
+        let (session, session_error) = match load_versioned::<Session>(&dir.join("session.json")) {
+            FileLoad::Loaded(session) => (session, None),
+            FileLoad::Missing => (Session::default(), None),
+            FileLoad::Corrupt { error, .. } => (Session::default(), Some(error)),
+        };
 
-        let mut settings: Settings = fs::read(dir.join("settings.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
+        let (mut settings, settings_error) =
+            match load_versioned::<Settings>(&dir.join("settings.json")) {
+                FileLoad::Loaded(settings) => (settings, None),
+                FileLoad::Missing => (Settings::default(), None),
+                FileLoad::Corrupt { error, .. } => (Settings::default(), Some(error)),
+            };
         settings.sidebar_width = clamp_sidebar_width(settings.sidebar_width);
 
         Self {
@@ -148,45 +301,235 @@ impl Store {
             session,
             settings,
             dir,
+            library_load,
+            session_error,
+            settings_error,
         }
     }
 
-    pub fn save_library(&self) {
-        if let Ok(data) = serde_json::to_vec_pretty(&self.library) {
-            atomic_write(&self.dir.join("library.json"), &data);
-        }
+    /// True when `session.json` was readable at load time and may be replaced.
+    pub fn session_writable(&self) -> bool {
+        self.session_error.is_none()
     }
 
-    pub fn save_session(&self) {
-        if let Ok(data) = serde_json::to_vec_pretty(&self.session) {
-            atomic_write(&self.dir.join("session.json"), &data);
-        }
+    /// True when `settings.json` was readable at load time and may be replaced.
+    pub fn settings_writable(&self) -> bool {
+        self.settings_error.is_none()
     }
 
-    pub fn save_settings(&self) {
-        if let Ok(data) = serde_json::to_vec_pretty(&self.settings) {
-            atomic_write(&self.dir.join("settings.json"), &data);
+    pub fn save_library(&self) -> io::Result<()> {
+        if let LibraryLoad::Corrupt { path, error } = &self.library_load {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to overwrite unreadable library at {}: {error}",
+                    path.display()
+                ),
+            ));
+        }
+        let data = serialize(&self.library, "library")?;
+        let path = self.dir.join("library.json");
+        rotate_library_backup(&self.dir, &path)?;
+        write_with_retry(&path, &data)
+    }
+
+    pub fn save_session(&self) -> io::Result<()> {
+        if let Some(error) = &self.session_error {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("refusing to overwrite unreadable session file: {error}"),
+            ));
+        }
+        let data = serialize(&self.session, "session")?;
+        write_with_retry(&self.dir.join("session.json"), &data)
+    }
+
+    pub fn save_settings(&self) -> io::Result<()> {
+        if let Some(error) = &self.settings_error {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("refusing to overwrite unreadable settings file: {error}"),
+            ));
+        }
+        let data = serialize(&self.settings, "settings")?;
+        write_with_retry(&self.dir.join("settings.json"), &data)
+    }
+
+    /// Replaces the in-memory library with `library.json.bak` and persists it.
+    /// The load state only leaves `Corrupt` once the restore has been written.
+    pub fn restore_from_backup(&mut self) -> io::Result<()> {
+        let backup = self.dir.join("library.json.bak");
+        let data = fs::read(&backup).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("could not read {}: {error}", backup.display()),
+            )
+        })?;
+        let mut library: Library = serde_json::from_slice(&data).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not a valid library: {error}", backup.display()),
+            )
+        })?;
+        migrate(&mut library).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {error}", backup.display()),
+            )
+        })?;
+        library.normalize_paths();
+
+        self.library = library;
+        let previous = std::mem::replace(&mut self.library_load, LibraryLoad::RecoveredFromBackup);
+        if let Err(error) = self.save_library() {
+            self.library_load = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Starts an empty library after the user confirmed. The unreadable file is
+    /// kept beside the new one so its bytes can still be recovered by hand.
+    pub fn start_fresh(&mut self) -> io::Result<()> {
+        self.preserve_unreadable_library()?;
+        self.library = Library::default();
+        let previous = std::mem::replace(&mut self.library_load, LibraryLoad::Loaded);
+        if let Err(error) = self.save_library() {
+            self.library_load = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn preserve_unreadable_library(&self) -> io::Result<()> {
+        let path = self.dir.join("library.json");
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        let target = self.dir.join(format!("library.json.corrupt-{stamp}"));
+        match fs::rename(&path, &target) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                format!("could not set aside {}: {error}", path.display()),
+            )),
         }
     }
 }
 
-fn atomic_write(path: &Path, data: &[u8]) {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = fs::create_dir_all(parent);
-    }
+fn serialize<T: Serialize>(value: &T, label: &str) -> io::Result<Vec<u8>> {
+    serde_json::to_vec_pretty(value).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("could not serialize {label}: {error}"),
+        )
+    })
+}
 
+/// Copies the current `library.json` to `library.json.bak` before it is
+/// replaced, but only when the current file parses and migrates. An unreadable
+/// current file must never overwrite the last good backup.
+fn rotate_library_backup(dir: &Path, current: &Path) -> io::Result<()> {
+    let Ok(data) = fs::read(current) else {
+        return Ok(());
+    };
+    let Ok(mut library) = serde_json::from_slice::<Library>(&data) else {
+        return Ok(());
+    };
+    if migrate(&mut library).is_err() {
+        return Ok(());
+    }
+    write_with_retry(&dir.join("library.json.bak"), &data)
+}
+
+fn write_with_retry(path: &Path, data: &[u8]) -> io::Result<()> {
+    match atomic_write(path, data) {
+        Err(error) if is_transient(&error) => atomic_write(path, data),
+        result => result,
+    }
+}
+
+fn is_transient(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+const MAX_TEMP_ATTEMPTS: u64 = 8;
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Replaces `path` with `data` atomically: the bytes land in a fresh temp file
+/// that is synced and then renamed over the target, so a reader never observes
+/// a partial write. The temp file is opened with `create_new`, which refuses to
+/// follow a file or symlink already planted at that path.
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let mut last_collision = None;
+    for attempt in 0..MAX_TEMP_ATTEMPTS {
+        let temp = temp_sibling(path, attempt);
+        match write_via_temp(path, data, &temp) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                last_collision = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_collision.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not create a unique temporary file",
+        )
+    }))
+}
+
+fn temp_sibling(path: &Path, attempt: u64) -> PathBuf {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "data.json".to_string());
-    let temp = path.with_file_name(format!("{name}.tmp-{}", std::process::id()));
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "data".to_string());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0);
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(
+        ".{name}.shelfmark-{}-{counter}-{nanos}-{attempt}.tmp",
+        std::process::id()
+    ))
+}
 
-    if fs::write(&temp, data).is_ok() && fs::rename(&temp, path).is_ok() {
-        return;
+fn write_via_temp(path: &Path, data: &[u8], temp: &Path) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(temp)?;
+    let written = file.write_all(data).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(temp);
+        return Err(error);
     }
-    let _ = fs::remove_file(&temp);
+    if let Ok(metadata) = fs::metadata(path)
+        && let Err(error) = fs::set_permissions(temp, metadata.permissions())
+    {
+        let _ = fs::remove_file(temp);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(temp, path) {
+        let _ = fs::remove_file(temp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn data_dir() -> PathBuf {
@@ -570,6 +913,7 @@ mod tests {
         assert_eq!(parsed.sidebar_width, SIDEBAR_DEFAULT_WIDTH);
 
         let settings = Settings {
+            version: SCHEMA_VERSION,
             theme: ThemePreference::Dark,
             font_size: 18.0,
             sidebar_width: 320.0,
@@ -635,6 +979,7 @@ mod tests {
         assert_eq!(decoded.folders[0].name, "Research");
 
         let session = Session {
+            version: SCHEMA_VERSION,
             files: vec![PathBuf::from("/tmp/one.md")],
             active: 0,
             modes: vec![ViewMode::Preview],
@@ -660,6 +1005,7 @@ mod tests {
 
         let alias = first.parent().unwrap().join(".").join("one.md");
         let library = Library {
+            version: SCHEMA_VERSION,
             next_id: 2,
             folders: vec![
                 Folder {
@@ -743,9 +1089,9 @@ mod tests {
         store.settings.theme = ThemePreference::Dark;
         let next_id = store.library.next_id;
 
-        store.save_library();
-        store.save_session();
-        store.save_settings();
+        store.save_library().unwrap();
+        store.save_session().unwrap();
+        store.save_settings().unwrap();
 
         for name in ["library.json", "session.json", "settings.json"] {
             assert!(dir.join(name).exists());
@@ -767,5 +1113,303 @@ mod tests {
         assert_eq!(loaded.session.modes, vec![ViewMode::Edit]);
         assert_eq!(loaded.session.window.unwrap().width, 800.0);
         assert_eq!(loaded.settings.theme, ThemePreference::Dark);
+    }
+
+    fn library_dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    fn stored_library(path: &Path) -> Library {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn corrupt_library_is_reported_and_never_overwritten() {
+        let dir = library_dir();
+        let path = dir.path().join("library.json");
+        let original = b"{\n  \"folders\": [ this is not json\n".to_vec();
+        fs::write(&path, &original).unwrap();
+
+        let mut store = Store::at(dir.path().to_path_buf());
+        match &store.library_load {
+            LibraryLoad::Corrupt { path: reported, .. } => assert_eq!(reported, &path),
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
+        assert!(store.library.folders.is_empty());
+
+        store.library.create_folder(None);
+        assert!(store.save_library().is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!dir.path().join("library.json.bak").exists());
+    }
+
+    #[test]
+    fn saving_rotates_one_generation_of_backup() {
+        let dir = library_dir();
+        let mut store = Store::at(dir.path().to_path_buf());
+        store.library.create_folder(None);
+        store.save_library().unwrap();
+        assert!(!dir.path().join("library.json.bak").exists());
+
+        let first_save = fs::read(dir.path().join("library.json")).unwrap();
+        store.library.create_folder(None);
+        store.save_library().unwrap();
+        assert_eq!(
+            fs::read(dir.path().join("library.json.bak")).unwrap(),
+            first_save
+        );
+
+        let second_save = fs::read(dir.path().join("library.json")).unwrap();
+        store.library.create_folder(None);
+        store.save_library().unwrap();
+        let backup = stored_library(&dir.path().join("library.json.bak"));
+        assert_eq!(
+            fs::read(dir.path().join("library.json.bak")).unwrap(),
+            second_save
+        );
+        assert_eq!(backup.version, SCHEMA_VERSION);
+        assert_eq!(backup.folders.len(), 2);
+        assert_eq!(
+            stored_library(&dir.path().join("library.json"))
+                .folders
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn rotation_never_copies_an_unreadable_file_over_a_good_backup() {
+        let dir = library_dir();
+        let mut store = Store::at(dir.path().to_path_buf());
+        store.library.create_folder(None);
+        store.save_library().unwrap();
+        store.library.create_folder(None);
+        store.save_library().unwrap();
+
+        let backup_path = dir.path().join("library.json.bak");
+        let good_backup = fs::read(&backup_path).unwrap();
+
+        // Simulate another process (or a bad sync) corrupting the file after
+        // this store loaded it.
+        fs::write(dir.path().join("library.json"), b"{ broken").unwrap();
+        store.library.create_folder(None);
+        store.save_library().unwrap();
+
+        assert_eq!(fs::read(&backup_path).unwrap(), good_backup);
+        assert_eq!(
+            stored_library(&dir.path().join("library.json"))
+                .folders
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn legacy_files_migrate_and_newer_versions_are_rejected() {
+        let dir = library_dir();
+        let path = dir.path().join("library.json");
+        fs::write(&path, br#"{"next_id":0,"folders":[],"files":[]}"#).unwrap();
+
+        let store = Store::at(dir.path().to_path_buf());
+        assert_eq!(store.library_load, LibraryLoad::Loaded);
+        assert_eq!(store.library.version, SCHEMA_VERSION);
+        store.save_library().unwrap();
+        assert_eq!(stored_library(&path).version, SCHEMA_VERSION);
+
+        let newer = br#"{"version":99,"next_id":0,"folders":[],"files":[]}"#.to_vec();
+        fs::write(&path, &newer).unwrap();
+        let store = Store::at(dir.path().to_path_buf());
+        match &store.library_load {
+            LibraryLoad::Corrupt { error, .. } => assert!(error.contains("newer"), "{error}"),
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
+        assert!(store.save_library().is_err());
+        assert_eq!(fs::read(&path).unwrap(), newer);
+    }
+
+    #[test]
+    fn unreadable_session_and_settings_are_left_alone() {
+        let dir = library_dir();
+        let session = br#"{"version":99,"files":["/tmp/a.md"],"active":0,"modes":[]}"#.to_vec();
+        let settings = b"{ not settings".to_vec();
+        fs::write(dir.path().join("session.json"), &session).unwrap();
+        fs::write(dir.path().join("settings.json"), &settings).unwrap();
+
+        let store = Store::at(dir.path().to_path_buf());
+        assert!(!store.session_writable());
+        assert!(!store.settings_writable());
+        assert!(store.session.files.is_empty());
+        assert!(store.save_session().is_err());
+        assert!(store.save_settings().is_err());
+        assert_eq!(fs::read(dir.path().join("session.json")).unwrap(), session);
+        assert_eq!(
+            fs::read(dir.path().join("settings.json")).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
+    fn restoring_a_backup_replaces_the_library_and_persists_it() {
+        let dir = library_dir();
+        let mut store = Store::at(dir.path().to_path_buf());
+        store.library.create_folder(None);
+        store.save_library().unwrap();
+        store.library.create_folder(None);
+        store.save_library().unwrap();
+
+        fs::write(dir.path().join("library.json"), b"{ broken").unwrap();
+        let mut store = Store::at(dir.path().to_path_buf());
+        assert!(matches!(store.library_load, LibraryLoad::Corrupt { .. }));
+
+        store.restore_from_backup().unwrap();
+        assert_eq!(store.library_load, LibraryLoad::RecoveredFromBackup);
+        assert_eq!(store.library.folders.len(), 1);
+
+        let loaded = Store::at(dir.path().to_path_buf());
+        assert_eq!(loaded.library_load, LibraryLoad::Loaded);
+        assert_eq!(loaded.library.folders.len(), 1);
+    }
+
+    #[test]
+    fn restoring_without_a_backup_keeps_the_corrupt_file() {
+        let dir = library_dir();
+        let path = dir.path().join("library.json");
+        let original = b"{ broken".to_vec();
+        fs::write(&path, &original).unwrap();
+
+        let mut store = Store::at(dir.path().to_path_buf());
+        assert!(store.restore_from_backup().is_err());
+        assert!(matches!(store.library_load, LibraryLoad::Corrupt { .. }));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn starting_fresh_preserves_the_unreadable_file() {
+        let dir = library_dir();
+        let path = dir.path().join("library.json");
+        let original = b"{ broken".to_vec();
+        fs::write(&path, &original).unwrap();
+
+        let mut store = Store::at(dir.path().to_path_buf());
+        store.start_fresh().unwrap();
+
+        assert_eq!(store.library_load, LibraryLoad::Loaded);
+        assert!(store.library.folders.is_empty());
+        assert_eq!(stored_library(&path).version, SCHEMA_VERSION);
+
+        let preserved: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("library.json.corrupt-"))
+            })
+            .collect();
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(fs::read(&preserved[0]).unwrap(), original);
+    }
+
+    #[test]
+    fn atomic_write_replaces_content_and_leaves_no_temp_files() {
+        let dir = library_dir();
+        let path = dir.path().join("note.md");
+        fs::write(&path, "old").unwrap();
+
+        atomic_write(&path, b"new").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_write_reports_a_failed_write() {
+        let dir = library_dir();
+        let target = dir.path().join("library.json");
+        fs::create_dir(&target).unwrap();
+
+        assert!(atomic_write(&target, b"data").is_err());
+        assert!(target.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_planted_temp_file_is_not_clobbered() {
+        let dir = library_dir();
+        let target = dir.path().join("note.md");
+        fs::write(&target, "original").unwrap();
+        let temp = dir.path().join("note.md.tmp-test");
+        fs::write(&temp, "planted").unwrap();
+
+        let error = write_via_temp(&target, b"new", &temp).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&temp).unwrap(), "planted");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_at_the_temp_path_is_not_followed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = library_dir();
+        let target = dir.path().join("note.md");
+        fs::write(&target, "original").unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, "safe").unwrap();
+        let temp = dir.path().join("note.md.tmp-test");
+        symlink(&victim, &temp).unwrap();
+
+        let error = write_via_temp(&target, b"new", &temp).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "safe");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_preserves_the_targets_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = library_dir();
+        let target = dir.path().join("note.md");
+        fs::write(&target, "old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+
+        atomic_write(&target, b"new").unwrap();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_reports_a_read_only_data_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = library_dir();
+        let store = Store::at(dir.path().to_path_buf());
+        store.save_library().unwrap();
+
+        let original_mode = fs::metadata(dir.path()).unwrap().permissions().mode();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = dir.path().join("probe.tmp");
+        let enforced = fs::write(&probe, b"probe").is_err();
+
+        let result = store.save_library();
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(original_mode)).unwrap();
+        let _ = fs::remove_file(&probe);
+
+        // Running as root bypasses directory permissions; there is nothing to
+        // assert in that case.
+        if enforced {
+            assert!(result.is_err());
+        }
     }
 }

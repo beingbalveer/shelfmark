@@ -21,7 +21,7 @@ mod status;
 use crate::platform;
 use crate::store::{
     Library, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, Store, ThemePreference, ViewMode,
-    WindowRect, canonical_path, sidebar_max_width,
+    WindowRect, atomic_write, canonical_path, sidebar_max_width,
 };
 use crate::theme::ExtraColors;
 
@@ -159,6 +159,7 @@ pub struct Shelfmark {
     _inline_subscription: Subscription,
     inline_folder_edit: Option<InlineFolderEdit>,
     pending_delete_folder: Option<u64>,
+    pending_start_fresh: bool,
 
     status: Option<SharedString>,
     status_since: Option<Instant>,
@@ -263,6 +264,7 @@ impl Shelfmark {
             _inline_subscription: inline_subscription,
             inline_folder_edit: None,
             pending_delete_folder: None,
+            pending_start_fresh: false,
             status: None,
             status_since: None,
             status_is_error: false,
@@ -326,6 +328,68 @@ impl Shelfmark {
         self.status_is_error = true;
     }
 
+    /// Routes a store save to the status bar. Autosaves stay quiet on success;
+    /// every failure is visible instead of being swallowed.
+    fn report_save(&mut self, result: std::io::Result<()>, label: &str) {
+        if let Err(error) = result {
+            self.set_status_error(format!("Could not save {label}: {error}"));
+        }
+    }
+
+    /// Persists settings unless the file on disk was unreadable at load time;
+    /// replacing it with this run's defaults would discard the only copy.
+    fn persist_settings(&mut self) {
+        if !self.store.settings_writable() {
+            self.set_status_error(
+                "Could not save settings: settings.json could not be read and was left untouched",
+            );
+            return;
+        }
+        let result = self.store.save_settings();
+        self.report_save(result, "settings");
+    }
+
+    // MARK: - Recovery
+
+    fn restore_library_from_backup(&mut self, cx: &mut Context<Self>) {
+        match self.store.restore_from_backup() {
+            Ok(()) => {
+                self.expanded_folders = self
+                    .store
+                    .library
+                    .folders
+                    .iter()
+                    .map(|folder| folder.id)
+                    .collect();
+                self.set_status("Restored library from backup");
+            }
+            Err(error) => self.set_status_error(format!("Could not restore backup: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn confirm_start_fresh(&mut self, cx: &mut Context<Self>) {
+        self.pending_start_fresh = false;
+        match self.store.start_fresh() {
+            Ok(()) => {
+                self.expanded_folders.clear();
+                self.set_status("Started a new library");
+            }
+            Err(error) => self.set_status_error(format!("Could not start a new library: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn open_data_folder(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = std::process::Command::new("open")
+            .arg(&self.store.dir)
+            .spawn()
+        {
+            self.set_status_error(format!("Could not open data folder: {error}"));
+        }
+        cx.notify();
+    }
+
     // MARK: - Session & documents
 
     fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -374,7 +438,11 @@ impl Shelfmark {
             .session
             .active
             .min(self.docs.len().saturating_sub(1));
-        self.persist_session();
+        // An unreadable session file is left untouched; the in-memory state for
+        // this run is the default one.
+        if self.store.session_writable() {
+            self.persist_session();
+        }
 
         for index in 0..self.docs.len() {
             if !self.docs[index].missing {
@@ -404,9 +472,15 @@ impl Shelfmark {
         if !self.session_dirty {
             return;
         }
-        self.store.save_session();
         self.session_dirty = false;
         self.session_save_due = None;
+        if !self.store.session_writable() {
+            // The file could not be parsed at load time; keep it as-is rather
+            // than replacing it with the defaults used for this run.
+            return;
+        }
+        let result = self.store.save_session();
+        self.report_save(result, "session");
     }
 
     fn flush_session_if_due(&mut self) {
@@ -508,7 +582,8 @@ impl Shelfmark {
         let preview = content::preview_markdown_with_citations(&content);
 
         self.store.library.ensure_file(&path);
-        self.store.save_library();
+        let result = self.store.save_library();
+        self.report_save(result, "library");
 
         self.docs.push(Document {
             path,
@@ -669,7 +744,7 @@ impl Shelfmark {
             doc.content = editor.read(cx).value().to_string();
         }
         let path = doc.path.clone();
-        let (saved, message) = match write_atomic(&path, doc.content.as_bytes()) {
+        let (saved, message) = match atomic_write(&path, doc.content.as_bytes()) {
             Ok(()) => {
                 doc.saved_content = doc.content.clone();
                 doc.modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -862,14 +937,16 @@ impl Shelfmark {
 
     fn add_to_folder(&mut self, path: &Path, folder_id: u64, cx: &mut Context<Self>) {
         self.store.library.add_file_to_folder(path, folder_id);
-        self.store.save_library();
+        let result = self.store.save_library();
+        self.report_save(result, "library");
         self.expanded_folders.insert(folder_id);
         cx.notify();
     }
 
     fn remove_from_folder(&mut self, path: &Path, folder_id: u64, cx: &mut Context<Self>) {
         self.store.library.remove_file_from_folder(path, folder_id);
-        self.store.save_library();
+        let result = self.store.save_library();
+        self.report_save(result, "library");
         cx.notify();
     }
 
@@ -958,7 +1035,8 @@ impl Shelfmark {
             &name,
             &mut self.expanded_folders,
         ) {
-            self.store.save_library();
+            let result = self.store.save_library();
+            self.report_save(result, "library");
         }
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -986,7 +1064,8 @@ impl Shelfmark {
         }) {
             self.inline_folder_edit = None;
         }
-        self.store.save_library();
+        let result = self.store.save_library();
+        self.report_save(result, "library");
         cx.notify();
     }
 
@@ -1034,7 +1113,8 @@ impl Shelfmark {
             {
                 folder.name = name;
             }
-            self.store.save_library();
+            let result = self.store.save_library();
+            self.report_save(result, "library");
         }
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -1069,7 +1149,8 @@ impl Shelfmark {
             return;
         };
         self.store.library.relocate_file(&old_path, &path);
-        self.store.save_library();
+        let result = self.store.save_library();
+        self.report_save(result, "library");
         let index = self.active;
         if let Some(doc) = self.docs.get_mut(index) {
             doc.path = path;
@@ -1218,6 +1299,9 @@ impl Shelfmark {
         } else if self.pending_close.is_some() {
             self.pending_close = None;
             cx.notify();
+        } else if self.pending_start_fresh {
+            self.pending_start_fresh = false;
+            cx.notify();
         } else if self.pending_quit {
             self.pending_quit = false;
             cx.notify();
@@ -1312,7 +1396,8 @@ impl Shelfmark {
             .library
             .files
             .retain(|file| file.path != action.path);
-        self.store.save_library();
+        let result = self.store.save_library();
+        self.report_save(result, "library");
         for index in (0..self.docs.len()).rev() {
             if self.docs[index].path == action.path && !self.docs[index].is_dirty() {
                 self.docs.remove(index);
@@ -1391,7 +1476,7 @@ impl Shelfmark {
     fn persist_sidebar_width(&mut self) {
         if (self.store.settings.sidebar_width - self.sidebar_width).abs() > 0.01 {
             self.store.settings.sidebar_width = self.sidebar_width;
-            self.store.save_settings();
+            self.persist_settings();
         }
     }
 
@@ -1426,26 +1511,6 @@ fn icon_button(
         .rounded(px(if box_size >= 26. { 6. } else { 4. }))
         .tooltip(tooltip)
         .icon(Icon::new(icon))
-}
-
-fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("document");
-    let temp = parent.join(format!(".{name}.shelfmark-{}.tmp", std::process::id()));
-    let result = (|| {
-        fs::write(&temp, contents)?;
-        if let Ok(metadata) = fs::metadata(path) {
-            fs::set_permissions(&temp, metadata.permissions())?;
-        }
-        fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
 }
 
 fn disambiguated_name(path: &Path, base: &str, duplicate: bool) -> String {
@@ -1589,6 +1654,7 @@ impl Render for Shelfmark {
             .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
             .child(self.render_header(&drag_state, window, cx))
+            .child(self.render_recovery_banner(cx))
             .child(workspace)
             .child(self.render_status(cx))
             .when(self.switcher_visible, |this| {
@@ -1599,6 +1665,9 @@ impl Render for Shelfmark {
             })
             .when(self.pending_delete_folder.is_some(), |this| {
                 this.child(self.render_delete_folder_dialog(cx))
+            })
+            .when(self.pending_start_fresh, |this| {
+                this.child(self.render_start_fresh_dialog(cx))
             })
             .when(self.show_settings, |this| {
                 this.child(self.render_settings_dialog(cx))
@@ -1648,11 +1717,10 @@ impl Render for Shelfmark {
 mod tests {
     use super::{
         InlineFolderEdit, active_after_removal, cancel_folder_draft, commit_folder_draft,
-        content::preview_markdown_with_citations, disambiguated_name, is_markdown, write_atomic,
+        content::preview_markdown_with_citations, disambiguated_name, is_markdown,
     };
     use crate::store::Library;
     use std::collections::HashSet;
-    use std::fs;
     use std::path::Path;
 
     fn new_folder_draft(library: &mut Library, parent: Option<u64>) -> InlineFolderEdit {
@@ -1757,24 +1825,6 @@ mod tests {
         assert_eq!(active_after_removal(0, 0, 2), 0);
         assert_eq!(active_after_removal(1, 0, 1), 0);
         assert_eq!(active_after_removal(0, 0, 0), 0);
-    }
-
-    #[test]
-    fn atomic_save_replaces_content_and_cleans_up() {
-        let dir = std::env::temp_dir().join(format!("shelfmark-atomic-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("note.md");
-        fs::write(&path, "old").unwrap();
-        write_atomic(&path, b"new").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
-        let leftovers = fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_name().to_string_lossy().contains("shelfmark"))
-            .count();
-        assert_eq!(leftovers, 0);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

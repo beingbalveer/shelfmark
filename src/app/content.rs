@@ -3,7 +3,7 @@ use std::time::SystemTime;
 
 use super::*;
 use crate::platform;
-use crate::store::ViewMode;
+use crate::store::{LibraryLoad, ViewMode};
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Editor;
@@ -15,6 +15,67 @@ const ARTICLE_MAX_WIDTH: f32 = 900.0;
 const ARTICLE_PADDING: f32 = 80.0;
 
 impl Shelfmark {
+    /// Persistent banner shown while `library.json` is unreadable. It stays up
+    /// until the user restores the backup or explicitly starts fresh; the
+    /// unreadable file is never rewritten from this path.
+    pub(super) fn render_recovery_banner(&self, cx: &mut Context<Self>) -> AnyElement {
+        let LibraryLoad::Corrupt { path, error } = &self.store.library_load else {
+            return div().into_any_element();
+        };
+        let extra = crate::theme::extra(self.dark_mode);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(16.))
+            .py(px(8.))
+            .bg(extra.warning_container)
+            .border_b_1()
+            .border_color(extra.outline_variant)
+            .text_size(px(12.))
+            .text_color(extra.on_warning_container)
+            .child(
+                Icon::new(IconName::CircleAlert)
+                    .with_size(px(14.))
+                    .text_color(extra.error),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(div().font_semibold().child("The library could not be read"))
+                    .child(
+                        div()
+                            .truncate()
+                            .child(format!("{} · {error}", path.display())),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("recovery-restore")
+                    .label("Restore Backup")
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| this.restore_library_from_backup(cx))),
+            )
+            .child(
+                Button::new("recovery-start-fresh")
+                    .label("Start Fresh…")
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pending_start_fresh = true;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("recovery-open-folder")
+                    .label("Open Data Folder")
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| this.open_data_folder(cx))),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_external_banner(&self, cx: &mut Context<Self>) -> AnyElement {
         let extra = crate::theme::extra(self.dark_mode);
         let Some(doc) = self.active_doc() else {
