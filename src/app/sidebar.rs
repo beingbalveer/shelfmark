@@ -459,6 +459,9 @@ impl Shelfmark {
             .on_drop(cx.listener(move |this, drag: &DragFile, _, cx| {
                 this.add_to_folder(&drag.path, folder_id, cx)
             }))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                this.handle_drop(paths.paths().to_vec(), Some(folder_id), window, cx);
+            }))
             .on_hover(cx.listener(move |this, hovered, _, cx| {
                 if *hovered {
                     this.hovered_folder = Some(folder_id);

@@ -1,5 +1,6 @@
 mod app;
 mod fuzzy;
+mod import;
 mod logo;
 mod menu;
 mod platform;

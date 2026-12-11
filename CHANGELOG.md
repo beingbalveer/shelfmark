@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **File > Add Folder…** and folder drops now import nested Markdown trees into the library in one background, cancellable scan, with added/skipped/failed counts and a visible message for unsupported drops.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
