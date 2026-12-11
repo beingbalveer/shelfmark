@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- File > Export as PDF… renders the active document (including unsaved edits) to a paginated, print-styled PDF.
+- File > Print… (`⌘P`) opens the system print panel for the same rendered content.
+- Quick Switcher moved to `⌘K` to free `⌘P` for printing.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

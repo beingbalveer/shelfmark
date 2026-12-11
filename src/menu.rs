@@ -1,11 +1,11 @@
 use crate::app::{
-    CloseTab, HideApp, HideOthers, MenuEdit, MinimizeWindow, NextTab, OpenFile, PreviousTab,
-    QuitApp, SaveFile, ShowAll, ShowSettings, ShowSwitcher, SwitchToTab, ToggleMode, ToggleSidebar,
-    ToggleTheme, ZoomWindow,
+    CloseTab, ExportPdf, HideApp, HideOthers, MenuEdit, MinimizeWindow, NextTab, OpenFile,
+    PreviousTab, PrintDocument, QuitApp, SaveFile, ShowAll, ShowSettings, ShowSwitcher,
+    SwitchToTab, ToggleMode, ToggleSidebar, ToggleTheme, ZoomWindow,
 };
 use gpui_kit::*;
 
-pub fn install(cx: &mut App) {
+pub fn install(cx: &mut App, has_document: bool) {
     let tab_items = (0..9)
         .map(|index| MenuItem::action(format!("Tab {}", index + 1), SwitchToTab { index }))
         .collect::<Vec<_>>();
@@ -26,6 +26,9 @@ pub fn install(cx: &mut App) {
             MenuItem::action("Open…", OpenFile),
             MenuItem::separator(),
             MenuItem::action("Save", SaveFile),
+            MenuItem::action("Export as PDF…", ExportPdf).disabled(!has_document),
+            MenuItem::action("Print…", PrintDocument).disabled(!has_document),
+            MenuItem::separator(),
             MenuItem::action("Close Tab", CloseTab),
         ]),
         Menu::new("Edit").items(vec![

@@ -1,15 +1,17 @@
 mod app;
+mod export;
 mod fuzzy;
 mod logo;
 mod menu;
 mod platform;
+mod print;
 mod store;
 mod theme;
 
 use app::{
-    CloseTab, Dismiss, HideApp, HideOthers, MinimizeWindow, NextResult, NextTab, OpenFile,
-    PrevResult, PreviousTab, QuitApp, SaveFile, Shelfmark, ShowSettings, ShowSwitcher, SwitchToTab,
-    ToggleMode, ToggleSidebar, ToggleTheme,
+    CloseTab, Dismiss, ExportPdf, HideApp, HideOthers, MinimizeWindow, NextResult, NextTab,
+    OpenFile, PrevResult, PreviousTab, PrintDocument, QuitApp, SaveFile, Shelfmark, ShowSettings,
+    ShowSwitcher, SwitchToTab, ToggleMode, ToggleSidebar, ToggleTheme,
 };
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
@@ -18,6 +20,19 @@ fn main() {
     let app = application().with_assets(assets::Assets);
     app.on_open_urls(platform::enqueue_open_urls);
     app.run(|cx| {
+        // TEMPORARY local verification hook: render a Markdown fixture to PDF
+        // and exit before any window opens. Removed before delivery.
+        if let (Ok(source), Ok(destination)) = (
+            std::env::var("SHELFMARK_EXPORT_PROBE"),
+            std::env::var("SHELFMARK_EXPORT_PROBE_OUT"),
+        ) {
+            let markdown = std::fs::read_to_string(source).expect("probe source");
+            let html = export::render_html(&markdown);
+            let result = print::export_pdf(&html, std::path::Path::new(&destination));
+            eprintln!("probe result: {result:?}");
+            std::process::exit(if result.is_ok() { 0 } else { 1 });
+        }
+
         // A bare `cargo run` has no bundle, so install the Dock icon at
         // runtime before the window appears. `app.run` executes on the main
         // thread, which AppKit requires for this call.
@@ -37,7 +52,8 @@ fn main() {
 
         cx.bind_keys([
             KeyBinding::new("cmd-o", OpenFile, None),
-            KeyBinding::new("cmd-p", ShowSwitcher, None),
+            KeyBinding::new("cmd-p", PrintDocument, None),
+            KeyBinding::new("cmd-shift-e", ExportPdf, None),
             KeyBinding::new("cmd-k", ShowSwitcher, None),
             KeyBinding::new("cmd-e", ToggleMode, None),
             KeyBinding::new("cmd-s", SaveFile, None),
@@ -67,7 +83,7 @@ fn main() {
             KeyBinding::new("cmd-q", QuitApp, None),
         ]);
 
-        menu::install(cx);
+        menu::install(cx, false);
 
         let window_bounds = store
             .session

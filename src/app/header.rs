@@ -186,7 +186,7 @@ impl Shelfmark {
                     cx,
                     "search",
                     IconName::Search,
-                    "Quick Switcher (⌘P)",
+                    "Quick Switcher (⌘K)",
                     15.,
                     26.,
                     (extra.toolbar_icon, extra.toolbar_icon_hover),
