@@ -1423,6 +1423,7 @@ impl Shelfmark {
             self.active = self.docs.len().saturating_sub(1);
         }
         self.persist_session();
+        self.sync_menu(cx);
         cx.notify();
     }
 
