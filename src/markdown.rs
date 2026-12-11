@@ -254,6 +254,9 @@ fn starts_block(line: &str) -> bool {
     if trimmed.starts_with('>') || trimmed.starts_with('|') {
         return true;
     }
+    if is_thematic_break(trimmed) {
+        return true;
+    }
     if trimmed.starts_with('-') || trimmed.starts_with('*') || trimmed.starts_with('+') {
         return trimmed.len() == 1 || trimmed[1..].starts_with(' ');
     }
@@ -266,6 +269,27 @@ fn starts_block(line: &str) -> bool {
         return rest.starts_with(". ") || rest.starts_with(") ");
     }
     false
+}
+
+/// A line of three or more `-`, `*`, or `_` (spaces allowed) is a thematic
+/// break, not paragraph text, when it cannot be a Setext underline.
+fn is_thematic_break(trimmed: &str) -> bool {
+    let mut marker = None;
+    let mut count = 0usize;
+    for character in trimmed.chars() {
+        match character {
+            ' ' => {}
+            '-' | '*' | '_' => {
+                if marker.is_some_and(|current| current != character) {
+                    return false;
+                }
+                marker = Some(character);
+                count += 1;
+            }
+            _ => return false,
+        }
+    }
+    count >= 3
 }
 
 #[cfg(test)]
@@ -425,5 +449,11 @@ mod tests {
     #[test]
     fn list_items_do_not_become_setext_headings() {
         assert!(headings("- item\n---\n").is_empty());
+    }
+
+    #[test]
+    fn thematic_breaks_do_not_start_a_paragraph() {
+        assert!(headings("***\n").is_empty());
+        assert_eq!(titles("---\ntext\n===\n"), vec![(1, "text".into())]);
     }
 }
