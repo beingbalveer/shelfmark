@@ -7,7 +7,7 @@ Thanks for taking the time to contribute. Shelfmark is a native macOS app writte
 Requirements:
 
 - macOS 14 or newer
-- Rust 1.87 or newer (install via [rustup](https://rustup.rs))
+- Rust 1.100 or newer (install via [rustup](https://rustup.rs))
 - Xcode command line tools (`xcode-select --install`)
 
 ```bash
@@ -24,8 +24,17 @@ Run the same checks as CI:
 
 ```bash
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo build --release --locked
+cargo +1.100.0 check --locked --all-targets   # the MSRV job runs this on 1.100.0
+cargo deny check                              # license, advisory, bans, and sources gates
+```
+
+CI also regenerates `THIRD_PARTY_LICENSES.md` and fails if the result differs. After changing dependencies, regenerate and commit it:
+
+```bash
+cargo about generate --locked --fail -o THIRD_PARTY_LICENSES.md about.hbs
 ```
 
 If you changed the UI, include a screenshot in the pull request. If you changed the icon vector (`resources/AppIcon.svg`), regenerate every raster asset:
