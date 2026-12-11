@@ -1,7 +1,7 @@
 use crate::app::{
-    CloseTab, HideApp, HideOthers, MenuEdit, MinimizeWindow, NextTab, OpenFile, PreviousTab,
-    QuitApp, SaveFile, ShowAll, ShowSettings, ShowSwitcher, SwitchToTab, ToggleMode, ToggleSidebar,
-    ToggleTheme, ZoomWindow,
+    CloseTab, DecreaseFontSize, HideApp, HideOthers, IncreaseFontSize, MenuEdit, MinimizeWindow,
+    NextTab, OpenFile, PreviousTab, QuitApp, ResetFontSize, SaveFile, ShowAll, ShowSettings,
+    ShowSwitcher, SwitchToTab, ToggleMode, ToggleSidebar, ToggleTheme, ZoomWindow,
 };
 use gpui_kit::*;
 
@@ -38,6 +38,10 @@ pub fn install(cx: &mut App) {
             MenuItem::os_action("Select All", MenuEdit, OsAction::SelectAll),
         ]),
         Menu::new("View").items(vec![
+            MenuItem::action("Increase Reading Size", IncreaseFontSize),
+            MenuItem::action("Decrease Reading Size", DecreaseFontSize),
+            MenuItem::action("Reset Reading Size", ResetFontSize),
+            MenuItem::separator(),
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::action("Toggle Preview / Edit", ToggleMode),
             MenuItem::action("Toggle Theme", ToggleTheme),

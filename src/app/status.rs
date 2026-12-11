@@ -2,7 +2,7 @@ use super::*;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 
-const STATUS_HEIGHT: f32 = 28.0;
+const STATUS_BASE_HEIGHT: f32 = 28.0;
 
 impl Shelfmark {
     pub(super) fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -27,7 +27,7 @@ impl Shelfmark {
             .id("status-bar")
             .flex()
             .items_center()
-            .h(px(STATUS_HEIGHT))
+            .h(crate::theme::chrome_metric(STATUS_BASE_HEIGHT))
             .w_full()
             .flex_shrink_0()
             .px(px(12.))
@@ -35,7 +35,7 @@ impl Shelfmark {
             .bg(theme.status_bar)
             .border_t_1()
             .border_color(theme.status_bar_border)
-            .text_size(px(11.5))
+            .text_size(crate::theme::chrome_text(11.5))
             .text_color(extra.on_surface_variant)
             .child(
                 div()
@@ -52,7 +52,7 @@ impl Shelfmark {
                             .truncate()
                             .cursor_pointer()
                             .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(11.5))
+                            .text_size(crate::theme::chrome_text(11.5))
                             .on_click(cx.listener(move |_, _, _, _| {
                                 if let Some(path) = &active_path {
                                     let _ = std::process::Command::new("open")
@@ -83,17 +83,25 @@ impl Shelfmark {
                     .gap(px(12.))
                     .flex_shrink_0()
                     .when(doc.is_some_and(|doc| !doc.missing), |this| {
-                        this.child(div().text_size(px(11.5)).child(format!(
-                            "{} words · {minutes} min read",
-                            format_count(words)
-                        )))
+                        this.child(
+                            div()
+                                .text_size(crate::theme::chrome_text(11.5))
+                                .child(format!(
+                                    "{} words · {minutes} min read",
+                                    format_count(words)
+                                )),
+                        )
                         .child(
                             div()
                                 .font_family(cx.theme().mono_font_family.clone())
-                                .text_size(px(11.5))
+                                .text_size(crate::theme::chrome_text(11.5))
                                 .child("UTF-8"),
                         )
-                        .child(div().text_size(px(11.5)).child("GFM"))
+                        .child(
+                            div()
+                                .text_size(crate::theme::chrome_text(11.5))
+                                .child("GFM"),
+                        )
                     })
                     .when_some(self.status.clone(), |this, status| {
                         this.child(

@@ -7,6 +7,16 @@ pub const SIDEBAR_DEFAULT_WIDTH: f32 = 240.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 220.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 420.0;
 
+pub const FONT_SIZE_DEFAULT: f32 = 16.0;
+pub const FONT_SIZE_MIN: f32 = 13.0;
+pub const FONT_SIZE_MAX: f32 = 20.0;
+
+pub const UI_SCALE_DEFAULT: f32 = 1.0;
+pub const UI_SCALE_SMALL: f32 = 0.9;
+pub const UI_SCALE_LARGE: f32 = 1.15;
+pub const UI_SCALE_MIN: f32 = UI_SCALE_SMALL;
+pub const UI_SCALE_MAX: f32 = UI_SCALE_LARGE;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
     #[default]
@@ -27,16 +37,40 @@ pub struct Settings {
     pub theme: ThemePreference,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
 }
 
 fn default_font_size() -> f32 {
-    16.0
+    FONT_SIZE_DEFAULT
+}
+
+fn default_ui_scale() -> f32 {
+    UI_SCALE_DEFAULT
 }
 
 fn default_sidebar_width() -> f32 {
     SIDEBAR_DEFAULT_WIDTH
+}
+
+/// Clamp a reading size to the supported range. A non-finite value (for
+/// example `NaN` from a hand-edited `settings.json`) falls back to the default.
+pub fn clamp_font_size(font_size: f32) -> f32 {
+    if !font_size.is_finite() {
+        return FONT_SIZE_DEFAULT;
+    }
+    font_size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX)
+}
+
+/// Clamp an interface scale to the supported range, mapping `NaN` to the
+/// default so a bad settings file can never produce an invalid layout.
+pub fn clamp_ui_scale(scale: f32) -> f32 {
+    if !scale.is_finite() {
+        return UI_SCALE_DEFAULT;
+    }
+    scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX)
 }
 
 /// Clamp a persisted sidebar width to the supported range.
@@ -67,6 +101,7 @@ impl Default for Settings {
         Self {
             theme: ThemePreference::System,
             font_size: default_font_size(),
+            ui_scale: default_ui_scale(),
             sidebar_width: default_sidebar_width(),
         }
     }
@@ -141,6 +176,8 @@ impl Store {
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
+        settings.font_size = clamp_font_size(settings.font_size);
+        settings.ui_scale = clamp_ui_scale(settings.ui_scale);
         settings.sidebar_width = clamp_sidebar_width(settings.sidebar_width);
 
         Self {
@@ -566,19 +603,42 @@ mod tests {
     fn settings_default_font_and_theme_round_trip() {
         let parsed: Settings = serde_json::from_str(r#"{"theme":"System"}"#).unwrap();
         assert_eq!(parsed.theme, ThemePreference::System);
-        assert_eq!(parsed.font_size, 16.0);
+        assert_eq!(parsed.font_size, FONT_SIZE_DEFAULT);
+        assert_eq!(parsed.ui_scale, UI_SCALE_DEFAULT);
         assert_eq!(parsed.sidebar_width, SIDEBAR_DEFAULT_WIDTH);
 
         let settings = Settings {
             theme: ThemePreference::Dark,
             font_size: 18.0,
+            ui_scale: UI_SCALE_LARGE,
             sidebar_width: 320.0,
         };
         let encoded = serde_json::to_vec(&settings).unwrap();
         let decoded: Settings = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded.theme, ThemePreference::Dark);
         assert_eq!(decoded.font_size, 18.0);
+        assert_eq!(decoded.ui_scale, UI_SCALE_LARGE);
         assert_eq!(decoded.sidebar_width, 320.0);
+    }
+
+    #[test]
+    fn font_size_clamps_to_supported_range() {
+        assert_eq!(clamp_font_size(f32::NAN), FONT_SIZE_DEFAULT);
+        assert_eq!(clamp_font_size(f32::INFINITY), FONT_SIZE_DEFAULT);
+        assert_eq!(clamp_font_size(12.0), FONT_SIZE_MIN);
+        assert_eq!(clamp_font_size(13.0), 13.0);
+        assert_eq!(clamp_font_size(17.0), 17.0);
+        assert_eq!(clamp_font_size(20.0), 20.0);
+        assert_eq!(clamp_font_size(25.0), FONT_SIZE_MAX);
+    }
+
+    #[test]
+    fn ui_scale_clamps_to_supported_range() {
+        assert_eq!(clamp_ui_scale(f32::NAN), UI_SCALE_DEFAULT);
+        assert_eq!(clamp_ui_scale(f32::NEG_INFINITY), UI_SCALE_DEFAULT);
+        assert_eq!(clamp_ui_scale(0.1), UI_SCALE_MIN);
+        assert_eq!(clamp_ui_scale(UI_SCALE_DEFAULT), UI_SCALE_DEFAULT);
+        assert_eq!(clamp_ui_scale(9.0), UI_SCALE_MAX);
     }
 
     #[test]
@@ -619,6 +679,36 @@ mod tests {
         .unwrap();
         let store = Store::at(dir.clone());
         assert_eq!(store.settings.sidebar_width, SIDEBAR_MIN_WIDTH);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn loading_settings_clamps_font_size_and_ui_scale() {
+        let dir = std::env::temp_dir().join(format!(
+            "shelfmark-settings-scale-clamp-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"theme":"Light","font_size":99.0,"ui_scale":9.0,"sidebar_width":240.0}"#,
+        )
+        .unwrap();
+
+        let store = Store::at(dir.clone());
+        assert_eq!(store.settings.font_size, FONT_SIZE_MAX);
+        assert_eq!(store.settings.ui_scale, UI_SCALE_MAX);
+
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"theme":"Light","font_size":5.0,"ui_scale":0.01,"sidebar_width":240.0}"#,
+        )
+        .unwrap();
+        let store = Store::at(dir.clone());
+        assert_eq!(store.settings.font_size, FONT_SIZE_MIN);
+        assert_eq!(store.settings.ui_scale, UI_SCALE_MIN);
 
         fs::remove_dir_all(&dir).unwrap();
     }
