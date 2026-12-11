@@ -91,7 +91,8 @@ pub fn install(cx: &mut App, state: &MenuState) {
             MenuItem::separator(),
             MenuItem::action("Next Tab", NextTab).disabled(state.tab_count < 2),
             MenuItem::action("Previous Tab", PreviousTab).disabled(state.tab_count < 2),
-            MenuItem::submenu(Menu::new("Go to Tab").items(tab_items)),
+            MenuItem::submenu(Menu::new("Go to Tab").items(tab_items))
+                .disabled(state.tab_count == 0),
         ]),
         Menu::new("Window").items(vec![
             MenuItem::action("Minimize", MinimizeWindow),

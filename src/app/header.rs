@@ -34,6 +34,7 @@ impl Shelfmark {
         for (index, doc) in self.docs.iter().enumerate() {
             let active = index == self.active;
             let dirty = doc.is_dirty();
+            let untitled = doc.untitled;
             let tab_theme = theme;
             let tab_group = format!("doc-tab-{index}");
 
@@ -77,7 +78,11 @@ impl Shelfmark {
                     .context_menu(move |menu, _, _| {
                         menu.menu("Close Other Tabs", Box::new(CloseOtherTabs { index }))
                             .separator()
-                            .menu("Reveal in Finder", Box::new(RevealTab { index }))
+                            .menu_with_disabled(
+                                "Reveal in Finder",
+                                Box::new(RevealTab { index }),
+                                untitled,
+                            )
                     })
                     .child(
                         Icon::new(IconName::FileText)
