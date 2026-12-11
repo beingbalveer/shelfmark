@@ -118,6 +118,9 @@ actions!(
         CopyPreviewSelection,
         SelectAllPreview,
         OpenLogs,
+        IncreaseFontSize,
+        DecreaseFontSize,
+        ResetFontSize,
         QuitApp
     ]
 );
@@ -287,6 +290,7 @@ pub struct Shelfmark {
     focus_handle: FocusHandle,
     dark_mode: bool,
     font_size: f32,
+    ui_scale: f32,
     sidebar_visible: bool,
     sidebar_width: f32,
     sidebar_resizing: bool,
@@ -372,7 +376,8 @@ impl Shelfmark {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::logo::init(cx);
         let store = Store::load();
-        let font_size = store.settings.font_size.clamp(13.0, 20.0);
+        let font_size = crate::store::clamp_font_size(store.settings.font_size);
+        let ui_scale = crate::store::clamp_ui_scale(store.settings.ui_scale);
         let sidebar_width = store.settings.sidebar_width;
         let dark_mode = match store.settings.theme {
             ThemePreference::Light => false,
@@ -449,7 +454,7 @@ impl Shelfmark {
             );
             if dark != this.dark_mode {
                 this.dark_mode = dark;
-                crate::theme::apply(cx, dark, this.font_size);
+                crate::theme::apply(cx, dark, this.font_size, this.ui_scale);
                 window.refresh();
                 cx.notify();
             }
@@ -463,6 +468,7 @@ impl Shelfmark {
             focus_handle,
             dark_mode,
             font_size,
+            ui_scale,
             sidebar_visible: true,
             sidebar_width,
             sidebar_resizing: false,
@@ -2636,6 +2642,35 @@ impl Shelfmark {
         self.toggle_theme(window, cx);
     }
 
+    fn action_increase_font_size(
+        &mut self,
+        _: &IncreaseFontSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_font_size(1.0, window, cx);
+    }
+
+    fn action_decrease_font_size(
+        &mut self,
+        _: &DecreaseFontSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_font_size(-1.0, window, cx);
+    }
+
+    fn action_reset_font_size(
+        &mut self,
+        _: &ResetFontSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_font_size(crate::store::FONT_SIZE_DEFAULT, window, cx);
+        self.set_status("Reading size reset to 16 px", cx);
+        cx.notify();
+    }
+
     fn action_show_settings(&mut self, _: &ShowSettings, _: &mut Window, cx: &mut Context<Self>) {
         self.show_settings = true;
         cx.notify();
@@ -3190,6 +3225,9 @@ impl Render for Shelfmark {
             .on_action(cx.listener(Self::action_dismiss))
             .on_action(cx.listener(Self::action_input_escape))
             .on_action(cx.listener(Self::action_toggle_theme))
+            .on_action(cx.listener(Self::action_increase_font_size))
+            .on_action(cx.listener(Self::action_decrease_font_size))
+            .on_action(cx.listener(Self::action_reset_font_size))
             .on_action(cx.listener(Self::action_show_settings))
             .on_action(cx.listener(Self::action_toggle_sidebar))
             .on_action(cx.listener(Self::action_switch_tab))

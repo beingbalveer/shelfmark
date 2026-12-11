@@ -1,8 +1,41 @@
 use gpui_kit::component::Theme;
 use gpui_kit::component::ThemeMode;
 use gpui_kit::component::highlighter::HighlightTheme;
-use gpui_kit::{App, Hsla, WindowAppearance, px, rgb};
+use gpui_kit::{App, Hsla, Pixels, WindowAppearance, px, rgb};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
+
+/// The smallest readable chrome text size, applied after scaling.
+pub const CHROME_TEXT_MIN: f32 = 12.0;
+
+/// Process-wide interface scale. `theme::apply` is the only writer, so every
+/// theme path publishes the same value the UI reads while rendering.
+static UI_SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+pub fn ui_scale() -> f32 {
+    f32::from_bits(UI_SCALE.load(Ordering::Relaxed))
+}
+
+fn set_ui_scale(scale: f32) {
+    UI_SCALE.store(scale.to_bits(), Ordering::Relaxed);
+}
+
+/// Chrome text size in px for a base size: scaled by the interface preference
+/// and never smaller than [`CHROME_TEXT_MIN`].
+pub fn chrome_text_at(base: f32, scale: f32) -> f32 {
+    (base * scale).max(CHROME_TEXT_MIN)
+}
+
+/// Chrome text size, scaled by the current interface preference.
+pub fn chrome_text(base: f32) -> Pixels {
+    px(chrome_text_at(base, ui_scale()))
+}
+
+/// Chrome layout metric (row height, bar height, spacing) scaled by the
+/// current interface preference. Metrics have no readability floor.
+pub fn chrome_metric(base: f32) -> Pixels {
+    px(base * ui_scale())
+}
 
 const WARM_LIGHT_HIGHLIGHT: &str = r##"{
   "name": "Shelfmark Warm Light",
@@ -244,8 +277,11 @@ pub fn extra(dark: bool) -> ExtraColors {
     }
 }
 
-/// Applies the warm-neutral Stitch palette to the light or dark app theme.
-pub fn apply(cx: &mut App, dark: bool, font_size: f32) {
+/// Applies the warm-neutral Stitch palette to the light or dark app theme and
+/// publishes the interface scale used by the chrome helpers.
+pub fn apply(cx: &mut App, dark: bool, font_size: f32, ui_scale: f32) {
+    set_ui_scale(crate::store::clamp_ui_scale(ui_scale));
+
     cx.set_window_appearance(Some(if dark {
         WindowAppearance::Dark
     } else {
@@ -459,4 +495,18 @@ pub fn apply(cx: &mut App, dark: bool, font_size: f32) {
             c.info_foreground = rgb(0xffffff).into();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_text_scales_with_a_readable_floor() {
+        assert_eq!(chrome_text_at(10.5, 0.9), CHROME_TEXT_MIN);
+        assert_eq!(chrome_text_at(11.5, 1.0), CHROME_TEXT_MIN);
+        assert_eq!(chrome_text_at(12.0, 1.0), 12.0);
+        assert!(chrome_text_at(13.0, 1.15) > 13.0);
+        assert!((chrome_text_at(13.0, 1.15) - 13.0 * 1.15).abs() < f32::EPSILON);
+    }
 }

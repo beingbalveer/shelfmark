@@ -189,7 +189,7 @@ impl Shelfmark {
                                         .border_1()
                                         .border_color(extra.outline_variant)
                                         .font_family(cx.theme().mono_font_family.clone())
-                                        .text_size(px(10.5))
+                                        .text_size(crate::theme::chrome_text(10.5))
                                         .text_color(extra.on_surface_variant)
                                         .child("⌘O"),
                                 ),
@@ -222,7 +222,7 @@ impl Shelfmark {
                                         .border_1()
                                         .border_color(extra.outline_variant)
                                         .font_family(cx.theme().mono_font_family.clone())
-                                        .text_size(px(10.5))
+                                        .text_size(crate::theme::chrome_text(10.5))
                                         .text_color(extra.on_surface_variant)
                                         .child("⌘K"),
                                 ),
@@ -238,7 +238,7 @@ impl Shelfmark {
                                         div()
                                             .px(px(8.))
                                             .pb(px(4.))
-                                            .text_size(px(10.5))
+                                            .text_size(crate::theme::chrome_text(10.5))
                                             .font_semibold()
                                             .text_color(extra.on_surface_variant)
                                             .child("RECENT"),
@@ -281,7 +281,7 @@ impl Shelfmark {
                                             .child(div().flex_1())
                                             .child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .text_size(crate::theme::chrome_text(11.))
                                                     .text_color(extra.on_surface_variant)
                                                     .truncate()
                                                     .child(parent),
@@ -293,7 +293,7 @@ impl Shelfmark {
                             div()
                                 .mt(px(10.))
                                 .px(px(8.))
-                                .text_size(px(11.5))
+                                .text_size(crate::theme::chrome_text(11.5))
                                 .text_color(extra.on_surface_variant)
                                 .child("Or drop a .md file anywhere in this window."),
                         ),
@@ -327,7 +327,7 @@ impl Shelfmark {
                 .child(
                     div()
                         .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(px(11.5))
+                        .text_size(crate::theme::chrome_text(11.5))
                         .text_color(extra.on_surface_variant)
                         .child(path),
                 )

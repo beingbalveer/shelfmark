@@ -2,7 +2,7 @@ use super::*;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 
-const STATUS_HEIGHT: f32 = 28.0;
+const STATUS_BASE_HEIGHT: f32 = 28.0;
 
 impl Shelfmark {
     pub(super) fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -37,7 +37,7 @@ impl Shelfmark {
             .id("status-bar")
             .flex()
             .items_center()
-            .h(px(STATUS_HEIGHT))
+            .h(crate::theme::chrome_metric(STATUS_BASE_HEIGHT))
             .w_full()
             .flex_shrink_0()
             .px(px(12.))
@@ -45,7 +45,7 @@ impl Shelfmark {
             .bg(theme.status_bar)
             .border_t_1()
             .border_color(theme.status_bar_border)
-            .text_size(px(11.5))
+            .text_size(crate::theme::chrome_text(11.5))
             .text_color(extra.on_surface_variant)
             .child(
                 div()
@@ -62,7 +62,7 @@ impl Shelfmark {
                             .truncate()
                             .cursor_pointer()
                             .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(11.5))
+                            .text_size(crate::theme::chrome_text(11.5))
                             .on_click(cx.listener(move |_, _, _, _| {
                                 if let Some(path) = &active_path {
                                     let _ = std::process::Command::new("open")
@@ -104,7 +104,7 @@ impl Shelfmark {
                                         .with_size(px(13.))
                                         .text_color(extra.on_surface_variant),
                                 )
-                                .child(div().text_size(px(11.5)).truncate().child(format!(
+                                .child(div().text_size(crate::theme::chrome_text(11.5)).truncate().child(format!(
                                     "Importing {}… {} files found",
                                     job.label,
                                     format_count(job.progress)

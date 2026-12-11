@@ -13,8 +13,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 
 const SIDEBAR_RESIZE_HANDLE_WIDTH: f32 = 5.0;
-const TREE_ROW_HEIGHT: f32 = 28.0;
-const FILE_ROW_HEIGHT: f32 = 28.0;
+const TREE_ROW_BASE_HEIGHT: f32 = 28.0;
+const FILE_ROW_BASE_HEIGHT: f32 = 28.0;
 
 #[derive(Clone)]
 struct DragFile {
@@ -55,7 +55,7 @@ impl Render for DragPreview {
                 .bg(theme.popover)
                 .border_1()
                 .border_color(theme.primary)
-                .text_size(px(12.))
+                .text_size(crate::theme::chrome_text(12.))
                 .text_color(theme.foreground)
                 .child(self.name.clone()),
         )
@@ -172,7 +172,7 @@ impl Shelfmark {
                                 div()
                                     .flex_1()
                                     .truncate()
-                                    .text_size(px(11.))
+                                    .text_size(crate::theme::chrome_text(11.))
                                     .font_semibold()
                                     .text_color(extra.on_surface_variant)
                                     .child("VIRTUAL FOLDERS"),
@@ -246,7 +246,7 @@ impl Shelfmark {
                                     div()
                                         .px(px(8.))
                                         .py(px(8.))
-                                        .text_size(px(12.))
+                                        .text_size(crate::theme::chrome_text(12.))
                                         .text_color(theme.muted_foreground)
                                         .child("No folders yet"),
                                 )
@@ -297,12 +297,12 @@ impl Shelfmark {
                 .relative()
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .h(px(FILE_ROW_HEIGHT))
-                .px(px(6.))
+                .gap(crate::theme::chrome_metric(8.))
+                .h(crate::theme::chrome_metric(FILE_ROW_BASE_HEIGHT))
+                .px(crate::theme::chrome_metric(6.))
                 .rounded(px(4.))
                 .cursor_pointer()
-                .text_size(px(13.))
+                .text_size(crate::theme::chrome_text(13.))
                 .text_color(label_color)
                 .bg(if is_active {
                     theme.sidebar_accent
@@ -487,12 +487,12 @@ impl Shelfmark {
             .relative()
             .flex()
             .items_center()
-            .gap(px(8.))
-            .h(px(TREE_ROW_HEIGHT))
-            .px(px(6.))
+            .gap(crate::theme::chrome_metric(8.))
+            .h(crate::theme::chrome_metric(TREE_ROW_BASE_HEIGHT))
+            .px(crate::theme::chrome_metric(6.))
             .rounded(px(4.))
             .cursor_pointer()
-            .text_size(px(13.))
+            .text_size(crate::theme::chrome_text(13.))
             .text_color(label_color)
             .when(drop_hover, |this| {
                 this.bg(if drop_allowed {
@@ -592,8 +592,8 @@ impl Shelfmark {
                             .with_size(Size::Small)
                             .bordered(true)
                             .focus_bordered(false)
-                            .text_size(px(13.))
-                            .h(px(22.))
+                            .text_size(crate::theme::chrome_text(13.))
+                            .h(crate::theme::chrome_metric(22.))
                             .rounded(px(4.))
                             .bg(theme.background)
                             .border_color(extra.outline_variant),

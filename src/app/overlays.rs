@@ -142,7 +142,7 @@ impl Shelfmark {
                     )
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(crate::theme::chrome_text(12.5))
                             .text_color(theme.foreground)
                             .truncate()
                             .child(item.title.clone()),
@@ -151,7 +151,7 @@ impl Shelfmark {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.5))
+                            .text_size(crate::theme::chrome_text(11.5))
                             .text_color(extra.on_surface_variant)
                             .truncate()
                             .child(item.detail.clone()),
@@ -169,7 +169,7 @@ impl Shelfmark {
                                         .py(px(1.))
                                         .rounded(px(3.))
                                         .bg(extra.tag_bg)
-                                        .text_size(px(10.5))
+                                        .text_size(crate::theme::chrome_text(10.5))
                                         .text_color(extra.tag_fg)
                                         .child(badge.clone())
                                 })),
@@ -184,7 +184,7 @@ impl Shelfmark {
                             .border_1()
                             .border_color(extra.outline_variant)
                             .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(10.5))
+                            .text_size(crate::theme::chrome_text(10.5))
                             .text_color(extra.on_surface_variant)
                             .child(if selected {
                                 "↵".to_string()
@@ -271,7 +271,7 @@ impl Shelfmark {
                             .border_t_1()
                             .border_color(extra.outline_variant.opacity(0.7))
                             .bg(extra.surface_low)
-                            .text_size(px(10.5))
+                            .text_size(crate::theme::chrome_text(10.5))
                             .text_color(extra.on_surface_variant)
                             .child("↑ / ↓ or ⌃N / ⌃P move  ·  ↵ open  ·  esc close"),
                     ),

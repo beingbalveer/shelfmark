@@ -12,10 +12,11 @@ mod window;
 pub use shelfmark::{fuzzy, import, links, logging, store, switcher};
 
 use app::{
-    CloseTab, Dismiss, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo, ExportPdf,
-    HideApp, HideOthers, MinimizeWindow, NewFile, NextResult, NextTab, OpenFile, PrevResult,
-    PreviousTab, PrintDocument, QuitApp, SaveAs, SaveFile, Shelfmark, ShowSettings, ShowSwitcher,
-    SwitchToTab, ToggleMode, ToggleSidebar, ToggleTheme,
+    CloseTab, DecreaseFontSize, Dismiss, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll,
+    EditUndo, ExportPdf, HideApp, HideOthers, IncreaseFontSize, MinimizeWindow, NewFile, NextResult,
+    NextTab, OpenFile, PrevResult, PreviousTab, PrintDocument, QuitApp, ResetFontSize, SaveAs,
+    SaveFile, Shelfmark, ShowSettings, ShowSwitcher, SwitchToTab, ToggleMode, ToggleSidebar,
+    ToggleTheme,
 };
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
@@ -46,9 +47,21 @@ fn main() {
                 WindowAppearance::Dark | WindowAppearance::VibrantDark
             ),
         };
-        theme::apply(cx, dark, store.settings.font_size.clamp(13.0, 20.0));
+        theme::apply(
+            cx,
+            dark,
+            store::clamp_font_size(store.settings.font_size),
+            store.settings.ui_scale,
+        );
 
         cx.bind_keys([
+            // Register ⌘+ first so the native View menu displays ⌘+. macOS
+            // reports shift+= as either "+" or "=", so both aliases are bound.
+            KeyBinding::new("cmd-+", IncreaseFontSize, None),
+            KeyBinding::new("cmd-shift-=", IncreaseFontSize, None),
+            KeyBinding::new("cmd-=", IncreaseFontSize, None),
+            KeyBinding::new("cmd--", DecreaseFontSize, None),
+            KeyBinding::new("cmd-0", ResetFontSize, None),
             KeyBinding::new("cmd-o", OpenFile, None),
             KeyBinding::new("cmd-n", NewFile, None),
             KeyBinding::new("cmd-p", PrintDocument, None),

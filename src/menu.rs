@@ -1,11 +1,12 @@
 use std::path::PathBuf;
 
 use crate::app::{
-    AddFolder, CloseTab, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo, ExportPdf,
-    HideApp, HideOthers, MinimizeWindow, NewFile, NextTab, OpenFile, OpenLogs, OpenRecent,
-    OpenRecentClear, PreviousTab, PrintDocument, QuitApp, ReportIssue, SaveAs, SaveFile, ShowAbout,
-    ShowAll, ShowDocumentation, ShowKeyboardShortcuts, ShowSettings, ShowSwitcher, SwitchToTab,
-    ToggleMode, ToggleSidebar, ToggleTheme, ZoomWindow,
+    AddFolder, CloseTab, DecreaseFontSize, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll,
+    EditUndo, ExportPdf, HideApp, HideOthers, IncreaseFontSize, MinimizeWindow, NewFile, NextTab,
+    OpenFile, OpenLogs, OpenRecent, OpenRecentClear, PreviousTab, PrintDocument, QuitApp,
+    ReportIssue, ResetFontSize, SaveAs, SaveFile, ShowAbout, ShowAll, ShowDocumentation,
+    ShowKeyboardShortcuts, ShowSettings, ShowSwitcher, SwitchToTab, ToggleMode, ToggleSidebar,
+    ToggleTheme, ZoomWindow,
 };
 use crate::store::recent_label;
 use gpui_kit::*;
@@ -94,6 +95,10 @@ fn menus(state: &MenuState) -> Vec<Menu> {
                 .disabled(edit_disabled),
         ]),
         Menu::new("View").items(vec![
+            MenuItem::action("Increase Reading Size", IncreaseFontSize),
+            MenuItem::action("Decrease Reading Size", DecreaseFontSize),
+            MenuItem::action("Reset Reading Size", ResetFontSize),
+            MenuItem::separator(),
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::action("Toggle Preview / Edit", ToggleMode).disabled(!state.has_document),
             MenuItem::action("Toggle Theme", ToggleTheme),
