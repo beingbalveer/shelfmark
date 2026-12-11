@@ -1,12 +1,12 @@
 mod app;
-mod fuzzy;
 mod instance;
 mod logo;
 mod menu;
 mod platform;
-mod store;
 mod theme;
 mod window;
+
+pub use shelfmark::{fuzzy, links, store, switcher};
 
 use app::{
     CloseTab, Dismiss, HideApp, HideOthers, MinimizeWindow, NextResult, NextTab, OpenFile,

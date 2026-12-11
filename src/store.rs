@@ -264,7 +264,7 @@ impl Store {
         Self::at(data_dir())
     }
 
-    pub(crate) fn at(dir: PathBuf) -> Self {
+    pub fn at(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&dir);
 
         let (library, library_load) = match load_versioned::<Library>(&dir.join("library.json")) {

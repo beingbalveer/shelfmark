@@ -1,20 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::*;
-use crate::fuzzy;
+use crate::switcher::{self, SwitcherItem, disambiguated_name};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder;
-
-pub(super) struct SwitcherItem {
-    path: PathBuf,
-    title: SharedString,
-    detail: SharedString,
-    badges: Vec<SharedString>,
-    is_open: bool,
-}
 
 impl Shelfmark {
     pub(super) fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -35,7 +27,7 @@ impl Shelfmark {
     }
 
     pub(super) fn switcher_items(&self, cx: &App) -> Vec<SwitcherItem> {
-        let query = self.query.read(cx).value().to_lowercase();
+        let query = self.query.read(cx).value().to_string();
         let mut seen = HashSet::new();
         let mut items = Vec::new();
 
@@ -66,19 +58,19 @@ impl Shelfmark {
                 .and_then(|value| value.to_str())
                 .and_then(|stem| stem_counts.get(stem))
                 .is_some_and(|count| *count > 1);
-            let mut badges: Vec<SharedString> = Vec::new();
+            let mut badges: Vec<String> = Vec::new();
             if let Some(file) = files_by_path.get(path) {
                 badges.extend(
                     file.folders
                         .iter()
                         .filter_map(|id| folder_names.get(id))
-                        .map(|name| SharedString::from(*name)),
+                        .map(|name| name.to_string()),
                 );
             }
             SwitcherItem {
                 path: path.to_path_buf(),
-                title: disambiguated_name(path, title, duplicate).into(),
-                detail: path.display().to_string().into(),
+                title: disambiguated_name(path, title, duplicate),
+                detail: path.display().to_string(),
                 badges,
                 is_open,
             }
@@ -96,34 +88,7 @@ impl Shelfmark {
             items.push(make_item(&file.path, &file.name, false));
         }
 
-        if query.is_empty() {
-            items.sort_by_cached_key(|item| (!item.is_open, item.title.to_lowercase()));
-        } else {
-            let mut scored: Vec<(i32, SwitcherItem)> = items
-                .into_iter()
-                .filter_map(|item| {
-                    let title_score = fuzzy::score(&query, &item.title).map(|score| score + 40);
-                    let detail_score = fuzzy::best_score(
-                        &query,
-                        std::iter::once(item.detail.as_ref())
-                            .chain(item.badges.iter().map(|badge| badge.as_ref())),
-                    );
-                    let best = title_score.into_iter().chain(detail_score).max()?;
-                    Some((best, item))
-                })
-                .collect();
-            scored.sort_by_cached_key(|(score, item)| {
-                (
-                    std::cmp::Reverse(*score),
-                    !item.is_open,
-                    item.title.to_lowercase(),
-                )
-            });
-            items = scored.into_iter().map(|(_, item)| item).collect();
-        }
-
-        items.truncate(20);
-        items
+        switcher::rank_items(&query, items)
     }
 
     pub(super) fn open_switcher_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
