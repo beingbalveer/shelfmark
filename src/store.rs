@@ -123,7 +123,7 @@ impl Store {
         Self::at(data_dir())
     }
 
-    pub(crate) fn at(dir: PathBuf) -> Self {
+    pub fn at(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&dir);
 
         let mut library: Library = fs::read(dir.join("library.json"))

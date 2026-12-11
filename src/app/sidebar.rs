@@ -3,6 +3,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use super::*;
+use crate::switcher::disambiguated_name;
 use gpui_kit::base::{HandleEdge, ResizeHandleContext, ResizeHandleState};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::ContextMenuExt;

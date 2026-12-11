@@ -18,6 +18,7 @@ mod settings;
 mod sidebar;
 mod status;
 
+use crate::links::{self, LinkError, is_markdown};
 use crate::platform;
 use crate::store::{
     Library, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, Store, ThemePreference, ViewMode,
@@ -736,37 +737,28 @@ impl Shelfmark {
     }
 
     fn open_markdown_link(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if link.starts_with('#') {
-            return;
-        }
         let Some(doc) = self.active_doc() else {
             return;
         };
-        let Some(base) = doc.path.parent().map(|parent| parent.to_path_buf()) else {
+        let Some(base) = doc.path.parent() else {
             return;
         };
-        let Ok(base_url) = url::Url::from_directory_path(&base) else {
-            return;
-        };
-        let Ok(target) = base_url.join(link) else {
-            self.set_status_error(format!("Could not resolve link: {link}"));
-            cx.notify();
-            return;
-        };
-        let Ok(path) = target.to_file_path() else {
-            return;
-        };
-        if !is_markdown(&path) {
-            self.set_status_error(format!("Not a Markdown link: {link}"));
-            cx.notify();
-            return;
+        match links::resolve_markdown_link(base, link) {
+            Ok(path) => self.open_path(path, window, cx),
+            Err(LinkError::Anchor | LinkError::NotAFile) => {}
+            Err(LinkError::Malformed) => {
+                self.set_status_error(format!("Could not resolve link: {link}"));
+                cx.notify();
+            }
+            Err(LinkError::NotMarkdown) => {
+                self.set_status_error(format!("Not a Markdown link: {link}"));
+                cx.notify();
+            }
+            Err(LinkError::Missing(path)) => {
+                self.set_status_error(format!("Link target not found: {}", path.display()));
+                cx.notify();
+            }
         }
-        if !path.exists() {
-            self.set_status_error(format!("Link target not found: {}", path.display()));
-            cx.notify();
-            return;
-        }
-        self.open_path(path, window, cx);
     }
 
     fn poll_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1448,19 +1440,6 @@ fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     result
 }
 
-fn disambiguated_name(path: &Path, base: &str, duplicate: bool) -> String {
-    if duplicate
-        && let Some(parent) = path
-            .parent()
-            .and_then(|parent| parent.file_name())
-            .and_then(|name| name.to_str())
-        && !parent.is_empty()
-    {
-        return format!("{parent}/{base}");
-    }
-    base.to_string()
-}
-
 fn active_after_removal(active: usize, removed: usize, remaining: usize) -> usize {
     if remaining == 0 {
         0
@@ -1522,16 +1501,6 @@ fn commit_folder_draft(
         expanded.insert(edit.folder_id);
     }
     true
-}
-
-fn is_markdown(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .map(|extension| extension.to_ascii_lowercase())
-            .as_deref(),
-        Some("md" | "markdown" | "mdown" | "mkd")
-    )
 }
 
 fn tint_index(key: &str) -> usize {
@@ -1648,9 +1617,11 @@ impl Render for Shelfmark {
 mod tests {
     use super::{
         InlineFolderEdit, active_after_removal, cancel_folder_draft, commit_folder_draft,
-        content::preview_markdown_with_citations, disambiguated_name, is_markdown, write_atomic,
+        content::preview_markdown_with_citations, write_atomic,
     };
+    use crate::links::is_markdown;
     use crate::store::Library;
+    use crate::switcher::disambiguated_name;
     use std::collections::HashSet;
     use std::fs;
     use std::path::Path;

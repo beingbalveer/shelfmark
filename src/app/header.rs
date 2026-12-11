@@ -8,6 +8,7 @@ use std::path::Path;
 
 use super::*;
 use crate::store::ViewMode;
+use crate::switcher::disambiguated_name;
 
 const HEADER_HEIGHT: f32 = 38.0;
 const HEADER_LEFT_COMPACT: f32 = 220.0;
