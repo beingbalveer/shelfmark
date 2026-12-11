@@ -81,7 +81,6 @@ actions!(
         ShowAll,
         MinimizeWindow,
         ZoomWindow,
-        MenuEdit,
         NextResult,
         PrevResult,
         CopyPreviewSelection,
@@ -247,7 +246,10 @@ impl Shelfmark {
             sidebar_resizing: false,
             sidebar_drag_offset: 0.0,
             sidebar_scroll: ScrollHandle::new(),
-            show_settings: std::env::var_os("SHELFMARK_SCREENSHOT_SETTINGS").is_some(),
+            // Debug-only hook for screenshot tooling: release builds compile
+            // the environment lookup out and always start on the document view.
+            show_settings: cfg!(debug_assertions)
+                && std::env::var_os("SHELFMARK_SCREENSHOT_SETTINGS").is_some(),
             expanded_folders,
             hovered_folder: None,
             hovered_file: None,
@@ -1354,8 +1356,6 @@ impl Shelfmark {
         window.zoom_window();
     }
 
-    fn action_menu_edit(&mut self, _: &MenuEdit, _: &mut Window, _: &mut Context<Self>) {}
-
     fn action_next_result(&mut self, _: &NextResult, _: &mut Window, cx: &mut Context<Self>) {
         if self.switcher_visible {
             let count = self.switcher_items(cx).len();
@@ -1634,7 +1634,6 @@ impl Render for Shelfmark {
             .on_action(cx.listener(Self::action_show_all))
             .on_action(cx.listener(Self::action_minimize))
             .on_action(cx.listener(Self::action_zoom))
-            .on_action(cx.listener(Self::action_menu_edit))
             .on_action(cx.listener(Self::action_next_result))
             .on_action(cx.listener(Self::action_prev_result))
             .on_action(cx.listener(Self::action_quit))
