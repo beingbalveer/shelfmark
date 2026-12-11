@@ -41,6 +41,7 @@ fn duplicate_canonical_paths_merge_across_folders() {
     fs::write(&note, "# one").unwrap();
 
     let library = Library {
+        version: shelfmark::store::SCHEMA_VERSION,
         next_id: 0,
         folders: vec![
             Folder {
@@ -122,6 +123,7 @@ fn orphaned_folders_are_reparented_to_root_on_load() {
     let temp = TempDir::new().unwrap();
     let data = temp.path().join("data");
     let library = Library {
+        version: shelfmark::store::SCHEMA_VERSION,
         next_id: 7,
         folders: vec![
             Folder {

@@ -465,7 +465,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// that is synced and then renamed over the target, so a reader never observes
 /// a partial write. The temp file is opened with `create_new`, which refuses to
 /// follow a file or symlink already planted at that path.
-pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
