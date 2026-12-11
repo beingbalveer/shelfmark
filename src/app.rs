@@ -21,8 +21,8 @@ mod status;
 use crate::links::{self, LinkError, is_markdown};
 use crate::platform;
 use crate::store::{
-    Library, MAX_FOLDER_DEPTH, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, Store, ThemePreference,
-    ViewMode, WindowRect, atomic_write, canonical_path, sidebar_max_width,
+    FolderMoveError, Library, MAX_FOLDER_DEPTH, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, Store,
+    ThemePreference, ViewMode, WindowRect, atomic_write, canonical_path, sidebar_max_width,
 };
 use crate::theme::ExtraColors;
 
@@ -147,6 +147,9 @@ pub struct Shelfmark {
     expanded_folders: HashSet<u64>,
     hovered_folder: Option<u64>,
     hovered_file: Option<PathBuf>,
+    dragging_folder: Option<u64>,
+    folder_drop_hover: Option<u64>,
+    root_drop_hover: bool,
 
     switcher_visible: bool,
     switcher_selected: usize,
@@ -256,6 +259,9 @@ impl Shelfmark {
             expanded_folders,
             hovered_folder: None,
             hovered_file: None,
+            dragging_folder: None,
+            folder_drop_hover: None,
+            root_drop_hover: false,
             switcher_visible: false,
             switcher_selected: 0,
             switcher_scroll: ScrollHandle::new(),
@@ -946,6 +952,59 @@ impl Shelfmark {
         cx.notify();
     }
 
+    /// Reparents a folder after a drag-and-drop. Validation happens in the
+    /// library, so a rejected drop leaves the tree exactly as it was.
+    fn move_folder_to(&mut self, folder_id: u64, new_parent: Option<u64>, cx: &mut Context<Self>) {
+        let folder_name = self
+            .store
+            .library
+            .folders
+            .iter()
+            .find(|folder| folder.id == folder_id)
+            .map(|folder| folder.name.clone());
+        let parent_name = new_parent.and_then(|id| {
+            self.store
+                .library
+                .folders
+                .iter()
+                .find(|folder| folder.id == id)
+                .map(|folder| folder.name.clone())
+        });
+
+        match self.store.library.move_folder(folder_id, new_parent) {
+            Ok(()) => {
+                let result = self.store.save_library();
+                self.report_save(result, "library");
+                if let Some(parent) = new_parent {
+                    self.expanded_folders.insert(parent);
+                }
+                self.reveal_folder(folder_id);
+                let name = folder_name.unwrap_or_else(|| "Folder".to_string());
+                match parent_name {
+                    Some(parent) => self.set_status(format!("Moved {name} into {parent}")),
+                    None => self.set_status(format!("Moved {name} to top level")),
+                }
+            }
+            Err(FolderMoveError::NotFound) => {
+                self.set_status_error("That folder no longer exists");
+            }
+            Err(FolderMoveError::IntoItself) => {
+                let name = folder_name.unwrap_or_else(|| "A folder".to_string());
+                self.set_status_error(format!("Cannot move {name} into itself"));
+            }
+            Err(FolderMoveError::IntoDescendant) => {
+                let name = folder_name.unwrap_or_else(|| "A folder".to_string());
+                self.set_status_error(format!("Cannot move {name} into its own subfolder"));
+            }
+            Err(FolderMoveError::TooDeep) => {
+                self.set_status_error(format!(
+                    "Folder nesting cannot exceed {MAX_FOLDER_DEPTH} levels"
+                ));
+            }
+        }
+        cx.notify();
+    }
+
     fn remove_from_folder(&mut self, path: &Path, folder_id: u64, cx: &mut Context<Self>) {
         self.store.library.remove_file_from_folder(path, folder_id);
         let result = self.store.save_library();
@@ -1616,6 +1675,15 @@ impl Render for Shelfmark {
         if self.sidebar_resizing && !cx.has_active_drag() {
             self.sidebar_resizing = false;
             self.persist_sidebar_width();
+        }
+        if !cx.has_active_drag()
+            && (self.dragging_folder.is_some()
+                || self.folder_drop_hover.is_some()
+                || self.root_drop_hover)
+        {
+            self.dragging_folder = None;
+            self.folder_drop_hover = None;
+            self.root_drop_hover = false;
         }
         let theme = cx.theme().colors;
         let drag_state =
