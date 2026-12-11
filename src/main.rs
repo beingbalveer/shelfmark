@@ -8,8 +8,8 @@ mod theme;
 
 use app::{
     CloseTab, Dismiss, HideApp, HideOthers, MinimizeWindow, NextResult, NextTab, OpenFile,
-    PrevResult, PreviousTab, QuitApp, SaveFile, Shelfmark, ShowSettings, ShowSwitcher, SwitchToTab,
-    ToggleMode, ToggleSidebar, ToggleTheme,
+    PrevResult, PreviousTab, QuitApp, ReopenClosedTab, SaveFile, Shelfmark, ShowSettings,
+    ShowSwitcher, SwitchToTab, ToggleMode, ToggleSidebar, ToggleTheme,
 };
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
@@ -42,6 +42,7 @@ fn main() {
             KeyBinding::new("cmd-e", ToggleMode, None),
             KeyBinding::new("cmd-s", SaveFile, None),
             KeyBinding::new("cmd-w", CloseTab, None),
+            KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
             KeyBinding::new("cmd-]", NextTab, None),
             KeyBinding::new("cmd-[", PreviousTab, None),
             KeyBinding::new("ctrl-n", NextResult, None),

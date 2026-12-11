@@ -1,7 +1,7 @@
 use crate::app::{
-    CloseTab, HideApp, HideOthers, MenuEdit, MinimizeWindow, NextTab, OpenFile, PreviousTab,
-    QuitApp, SaveFile, ShowAll, ShowSettings, ShowSwitcher, SwitchToTab, ToggleMode, ToggleSidebar,
-    ToggleTheme, ZoomWindow,
+    CloseOtherTabs, CloseTab, CloseTabsToTheRight, HideApp, HideOthers, MenuEdit, MinimizeWindow,
+    NextTab, OpenFile, PreviousTab, QuitApp, ReopenClosedTab, SaveFile, ShowAll, ShowSettings,
+    ShowSwitcher, SwitchToTab, ToggleMode, ToggleSidebar, ToggleTheme, ZoomWindow,
 };
 use gpui_kit::*;
 
@@ -26,7 +26,14 @@ pub fn install(cx: &mut App) {
             MenuItem::action("Open…", OpenFile),
             MenuItem::separator(),
             MenuItem::action("Save", SaveFile),
+            MenuItem::action("Reopen Closed Tab", ReopenClosedTab),
+            MenuItem::separator(),
             MenuItem::action("Close Tab", CloseTab),
+            MenuItem::action("Close Other Tabs", CloseOtherTabs { index: None }),
+            MenuItem::action(
+                "Close Tabs to the Right",
+                CloseTabsToTheRight { index: None },
+            ),
         ]),
         Menu::new("Edit").items(vec![
             MenuItem::os_action("Undo", MenuEdit, OsAction::Undo),

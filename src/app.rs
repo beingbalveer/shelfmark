@@ -17,6 +17,7 @@ mod overlays;
 mod settings;
 mod sidebar;
 mod status;
+mod tabs;
 
 use crate::platform;
 use crate::store::{
@@ -24,6 +25,7 @@ use crate::store::{
     WindowRect, canonical_path, sidebar_max_width,
 };
 use crate::theme::ExtraColors;
+use tabs::{ClosedTab, ReopenStack};
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = shelfmark, no_json)]
@@ -34,6 +36,21 @@ pub struct SwitchToTab {
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = shelfmark, no_json)]
 pub struct CloseOtherTabs {
+    /// `None` targets the active tab, which is what the File menu passes.
+    /// A tab's context menu passes its own index.
+    pub index: Option<usize>,
+}
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = shelfmark, no_json)]
+pub struct CloseTabsToTheRight {
+    /// `None` targets the active tab, which is what the File menu passes.
+    pub index: Option<usize>,
+}
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = shelfmark, no_json)]
+pub struct TogglePinTab {
     pub index: usize,
 }
 
@@ -86,6 +103,7 @@ actions!(
         PrevResult,
         CopyPreviewSelection,
         SelectAllPreview,
+        ReopenClosedTab,
         QuitApp
     ]
 );
@@ -109,6 +127,7 @@ struct Document {
     modified: Option<SystemTime>,
     external_change: bool,
     missing: bool,
+    pinned: bool,
 }
 
 impl Document {
@@ -120,6 +139,13 @@ impl Document {
         self.preview = content::preview_markdown_with_citations(&self.content);
         self.preview_revision = self.preview_revision.wrapping_add(1);
     }
+}
+
+/// Drag payload for a tab, identified by path so a reorder survives index
+/// changes while the gesture is in flight.
+#[derive(Clone)]
+struct DragTab {
+    path: PathBuf,
 }
 
 struct InlineFolderEdit {
@@ -168,6 +194,8 @@ pub struct Shelfmark {
 
     session_dirty: bool,
     session_save_due: Option<Instant>,
+
+    closed_tabs: ReopenStack,
 
     live_reload_task: Task<()>,
 }
@@ -270,6 +298,7 @@ impl Shelfmark {
             pending_quit: false,
             session_dirty: false,
             session_save_due: None,
+            closed_tabs: ReopenStack::default(),
             live_reload_task: Task::ready(()),
         };
 
@@ -329,20 +358,24 @@ impl Shelfmark {
     // MARK: - Session & documents
 
     fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.store.session.clone();
+        let active_path = session
+            .files
+            .get(session.active)
+            .map(|path| canonical_path(path));
+        let pinned_paths: HashSet<PathBuf> = session
+            .pinned
+            .iter()
+            .map(|path| canonical_path(path))
+            .collect();
+
         let mut restored = Vec::new();
-        for (index, path) in self.store.session.files.clone().into_iter().enumerate() {
-            let path = canonical_path(&path);
-            let (content, missing) = match fs::read_to_string(&path) {
-                Ok(content) => (content, false),
-                Err(_) => (String::new(), true),
+        for (index, path) in session.files.iter().enumerate() {
+            let path = canonical_path(path);
+            let Some((content, missing)) = read_session_document(&path) else {
+                continue;
             };
-            let mode = self
-                .store
-                .session
-                .modes
-                .get(index)
-                .copied()
-                .unwrap_or_default();
+            let mode = session.modes.get(index).copied().unwrap_or_default();
             let title = path
                 .file_stem()
                 .map(|name| name.to_string_lossy().to_string())
@@ -365,15 +398,18 @@ impl Shelfmark {
                 modified,
                 external_change: false,
                 missing,
+                pinned: pinned_paths.contains(&path),
             });
         }
 
+        // Pinned tabs always live at the left of the strip, in the relative
+        // order the session stored them.
+        restored.sort_by_key(|doc| !doc.pinned);
+
         self.docs = restored;
-        self.active = self
-            .store
-            .session
-            .active
-            .min(self.docs.len().saturating_sub(1));
+        self.active = active_path
+            .and_then(|path| self.docs.iter().position(|doc| doc.path == path))
+            .unwrap_or_else(|| session.active.min(self.docs.len().saturating_sub(1)));
         self.persist_session();
 
         for index in 0..self.docs.len() {
@@ -392,6 +428,12 @@ impl Shelfmark {
         self.store.session.files = self.docs.iter().map(|doc| doc.path.clone()).collect();
         self.store.session.modes = self.docs.iter().map(|doc| doc.mode).collect();
         self.store.session.active = self.active;
+        self.store.session.pinned = self
+            .docs
+            .iter()
+            .filter(|doc| doc.pinned)
+            .map(|doc| doc.path.clone())
+            .collect();
         self.queue_session_save();
     }
 
@@ -507,6 +549,7 @@ impl Shelfmark {
         let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
         let preview = content::preview_markdown_with_citations(&content);
 
+        self.closed_tabs.forget(&path);
         self.store.library.ensure_file(&path);
         self.store.save_library();
 
@@ -526,6 +569,7 @@ impl Shelfmark {
             modified,
             external_change: false,
             missing: false,
+            pinned: false,
         });
         let index = self.docs.len() - 1;
         self.ensure_preview_state(index, cx);
@@ -535,14 +579,92 @@ impl Shelfmark {
         cx.notify();
     }
 
+    /// Captures a tab's path, mode, and scroll offset before it is removed so
+    /// `⌘⇧T` can restore it.
+    fn record_closed_tab(&mut self, index: usize) {
+        let Some(doc) = self.docs.get(index) else {
+            return;
+        };
+        let scroll_y = doc.preview_scroll.offset().y;
+        self.closed_tabs.push(ClosedTab {
+            path: doc.path.clone(),
+            mode: doc.mode,
+            scroll_y: Some(scroll_y.into()),
+        });
+    }
+
     fn close_tab_at(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.docs.len() {
             return;
         }
+        self.record_closed_tab(index);
         self.docs.remove(index);
         self.active = active_after_removal(self.active, index, self.docs.len());
         self.persist_session();
         platform::set_unsaved(self.docs.iter().any(|doc| doc.is_dirty()));
+        cx.notify();
+    }
+
+    fn pinned_count(&self) -> usize {
+        self.docs.iter().filter(|doc| doc.pinned).count()
+    }
+
+    fn active_path(&self) -> Option<PathBuf> {
+        self.docs.get(self.active).map(|doc| doc.path.clone())
+    }
+
+    /// Moves a dragged tab onto `to`, keeping pinned tabs inside the leading
+    /// pinned block and the active document active.
+    fn reorder_tab(&mut self, from_path: &Path, to: usize, cx: &mut Context<Self>) {
+        let Some(from) = self.docs.iter().position(|doc| doc.path == from_path) else {
+            return;
+        };
+        let Some(target) = tabs::move_index(from, to, self.pinned_count()) else {
+            return;
+        };
+        if target >= self.docs.len() {
+            return;
+        }
+        let active = self.active_path();
+        let doc = self.docs.remove(from);
+        self.docs.insert(target, doc);
+        if let Some(path) = active
+            && let Some(index) = self.docs.iter().position(|doc| doc.path == path)
+        {
+            self.active = index;
+        }
+        self.persist_session();
+        cx.notify();
+    }
+
+    /// Drops a tab on the empty strip after the last tab.
+    fn reorder_tab_to_end(&mut self, from_path: &Path, cx: &mut Context<Self>) {
+        let Some(last) = self.docs.len().checked_sub(1) else {
+            return;
+        };
+        self.reorder_tab(from_path, last, cx);
+    }
+
+    /// Pins or unpins a tab, sending it to the matching edge of its block.
+    fn toggle_pin(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.docs.len() {
+            return;
+        }
+        let pin = !self.docs[index].pinned;
+        let target = tabs::repin_index(index, self.pinned_count(), pin);
+        if target >= self.docs.len() {
+            return;
+        }
+        let active = self.active_path();
+        self.docs[index].pinned = pin;
+        let doc = self.docs.remove(index);
+        self.docs.insert(target, doc);
+        if let Some(path) = active
+            && let Some(index) = self.docs.iter().position(|doc| doc.path == path)
+        {
+            self.active = index;
+        }
+        self.persist_session();
         cx.notify();
     }
 
@@ -1268,12 +1390,19 @@ impl Shelfmark {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if action.index >= self.docs.len() {
+        if self.docs.is_empty() {
             return;
         }
-        let keep = self.docs[action.index].path.clone();
+        let index = action.index.unwrap_or(self.active);
+        let Some(keep) = self.docs.get(index).map(|doc| doc.path.clone()) else {
+            return;
+        };
         for index in (0..self.docs.len()).rev() {
-            if index != action.index && !self.docs[index].is_dirty() {
+            if self.docs[index].path != keep
+                && !self.docs[index].pinned
+                && !self.docs[index].is_dirty()
+            {
+                self.record_closed_tab(index);
                 self.docs.remove(index);
             }
         }
@@ -1283,6 +1412,77 @@ impl Shelfmark {
             .position(|doc| doc.path == keep)
             .unwrap_or(0);
         self.persist_session();
+        platform::set_unsaved(self.docs.iter().any(|doc| doc.is_dirty()));
+        cx.notify();
+    }
+
+    fn action_close_tabs_right(
+        &mut self,
+        action: &CloseTabsToTheRight,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.docs.is_empty() {
+            return;
+        }
+        let target = action.index.unwrap_or(self.active);
+        if target >= self.docs.len() {
+            return;
+        }
+        let active = self.active_path();
+        for index in (target + 1..self.docs.len()).rev() {
+            if !self.docs[index].pinned && !self.docs[index].is_dirty() {
+                self.record_closed_tab(index);
+                self.docs.remove(index);
+            }
+        }
+        self.active = active
+            .and_then(|path| self.docs.iter().position(|doc| doc.path == path))
+            .unwrap_or_else(|| target.min(self.docs.len().saturating_sub(1)));
+        self.persist_session();
+        platform::set_unsaved(self.docs.iter().any(|doc| doc.is_dirty()));
+        cx.notify();
+    }
+
+    fn action_toggle_pin(&mut self, action: &TogglePinTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_pin(action.index, cx);
+    }
+
+    fn action_reopen_closed_tab(
+        &mut self,
+        _: &ReopenClosedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut skipped = false;
+        while let Some(entry) = self.closed_tabs.pop() {
+            let path = canonical_path(&entry.path);
+            if !path.exists() {
+                skipped = true;
+                self.set_status_error(format!(
+                    "Could not reopen {}: file no longer exists",
+                    path.display()
+                ));
+                continue;
+            }
+            self.open_path(path.clone(), window, cx);
+            let Some(index) = self.docs.iter().position(|doc| doc.path == path) else {
+                return;
+            };
+            if self.docs[index].mode != entry.mode {
+                self.set_mode(entry.mode, window, cx);
+            }
+            if let Some(scroll_y) = entry.scroll_y {
+                self.docs[index]
+                    .preview_scroll
+                    .set_offset(point(px(0.), px(scroll_y)));
+            }
+            cx.notify();
+            return;
+        }
+        if !skipped {
+            self.set_status_error("No closed tabs to reopen");
+        }
         cx.notify();
     }
 
@@ -1534,6 +1734,17 @@ fn is_markdown(path: &Path) -> bool {
     )
 }
 
+/// Reads a session document, returning `None` when the file was deleted so
+/// launch can forget it silently. Other read errors keep today's behavior: an
+/// empty placeholder tab flagged missing.
+fn read_session_document(path: &Path) -> Option<(String, bool)> {
+    match fs::read_to_string(path) {
+        Ok(content) => Some((content, false)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some((String::new(), true)),
+    }
+}
+
 fn tint_index(key: &str) -> usize {
     key.bytes().fold(0usize, |acc, byte| {
         acc.wrapping_mul(31).wrapping_add(byte as usize)
@@ -1625,6 +1836,9 @@ impl Render for Shelfmark {
             .on_action(cx.listener(Self::action_toggle_sidebar))
             .on_action(cx.listener(Self::action_switch_tab))
             .on_action(cx.listener(Self::action_close_others))
+            .on_action(cx.listener(Self::action_close_tabs_right))
+            .on_action(cx.listener(Self::action_toggle_pin))
+            .on_action(cx.listener(Self::action_reopen_closed_tab))
             .on_action(cx.listener(Self::action_reveal_tab))
             .on_action(cx.listener(Self::action_reveal_path))
             .on_action(cx.listener(Self::action_remove_library_file))
@@ -1648,7 +1862,8 @@ impl Render for Shelfmark {
 mod tests {
     use super::{
         InlineFolderEdit, active_after_removal, cancel_folder_draft, commit_folder_draft,
-        content::preview_markdown_with_citations, disambiguated_name, is_markdown, write_atomic,
+        content::preview_markdown_with_citations, disambiguated_name, is_markdown,
+        read_session_document, write_atomic,
     };
     use crate::store::Library;
     use std::collections::HashSet;
@@ -1795,6 +2010,23 @@ mod tests {
         }
         assert!(!is_markdown(Path::new("a.txt")));
         assert!(!is_markdown(Path::new("a.png")));
+    }
+
+    #[test]
+    fn deleted_session_documents_are_skipped() {
+        let dir = std::env::temp_dir().join(format!("shelfmark-session-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("note.md");
+        fs::write(&existing, "# note").unwrap();
+
+        assert_eq!(
+            read_session_document(&existing),
+            Some(("# note".to_string(), false))
+        );
+        assert_eq!(read_session_document(&dir.join("gone.md")), None);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

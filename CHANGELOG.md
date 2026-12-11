@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Tabs can be dragged to reorder; tab order and pinning survive restart.
+- `⌘⇧T` (File > Reopen Closed Tab) restores recently closed tabs with their mode and preview position.
+- Pin a tab from its context menu to keep it at the left; pinned tabs survive Close Other Tabs.
+- File > Close Other Tabs and Close Tabs to the Right skip dirty tabs and leave pinned tabs open.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
