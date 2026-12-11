@@ -18,7 +18,9 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 mod content;
+mod find;
 mod header;
+mod outline;
 mod overlays;
 mod settings;
 mod sidebar;
@@ -139,6 +141,13 @@ actions!(
         DecreaseFontSize,
         ResetFontSize,
         ReopenClosedTab,
+        ShowFind,
+        FindNext,
+        FindPrevious,
+        ShowOutline,
+        OutlineNext,
+        OutlinePrevious,
+        OutlineActivate,
         QuitApp
     ]
 );
@@ -352,6 +361,22 @@ pub struct Shelfmark {
     import: Option<ImportJob>,
     show_about: bool,
 
+    find_visible: bool,
+    find_input: Entity<InputState>,
+    _find_subscription: Subscription,
+    find_index: usize,
+    find_matches: Vec<std::ops::Range<usize>>,
+    /// Query the current matches were computed for. A change resets the active
+    /// match to the first one.
+    find_query_applied: String,
+
+    outline_visible: bool,
+    outline_selected: usize,
+    outline_scroll: ScrollHandle,
+    outline_headings: Vec<crate::markdown::Heading>,
+    outline_focus: FocusHandle,
+    outline_task: Task<()>,
+
     session_dirty: bool,
     watcher: FileWatcher,
     watches_ok: bool,
@@ -445,6 +470,21 @@ impl Shelfmark {
             });
 
         let focus_handle = cx.focus_handle();
+
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in document"));
+        let find_subscription =
+            cx.subscribe_in(&find_input, window, |this, _, event, _window, cx| {
+                if !this.find_visible {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => this.refresh_find(cx),
+                    InputEvent::PressEnter { shift, .. } => this.step_find(!*shift, cx),
+                    _ => {}
+                }
+            });
+        let outline_focus = cx.focus_handle();
+
         let expanded_folders = store
             .library
             .folders
@@ -523,6 +563,18 @@ impl Shelfmark {
             pending_quit: false,
             import: None,
             show_about: false,
+            find_visible: false,
+            find_input,
+            _find_subscription: find_subscription,
+            find_index: 0,
+            find_matches: Vec::new(),
+            find_query_applied: String::new(),
+            outline_visible: false,
+            outline_selected: 0,
+            outline_scroll: ScrollHandle::new(),
+            outline_headings: Vec::new(),
+            outline_focus,
+            outline_task: Task::ready(()),
             session_dirty: false,
             watcher: FileWatcher::new(watch_sender),
             watches_ok: false,
@@ -1028,12 +1080,17 @@ impl Shelfmark {
             return;
         }
         let state = cx.new(|cx| TextViewState::markdown(preview.as_ref(), cx));
-        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        cx.observe(&state, |this, _, cx| {
+            this.refresh_find(cx);
+            cx.notify();
+        })
+        .detach();
         let doc = &mut self.docs[index];
         doc.preview_state = Some(state);
         doc.preview_state_revision = revision;
         doc.preview_pending = false;
         doc.preview_task = None;
+        self.refresh_document_panels(cx);
         cx.notify();
     }
 
@@ -1257,6 +1314,7 @@ impl Shelfmark {
         }
         self.release_inactive_previews(index);
         self.show_active_view(index, window, cx);
+        self.refresh_document_panels(cx);
         cx.notify();
     }
 
@@ -1291,6 +1349,8 @@ impl Shelfmark {
                     {
                         this.docs[index].set_content(value);
                     }
+                    this.refresh_find(cx);
+                    this.schedule_outline_refresh(cx);
                     platform::set_unsaved(this.docs.iter().any(|doc| doc.is_dirty()));
                     this.ensure_fallback(cx);
                     cx.notify();
@@ -1351,6 +1411,7 @@ impl Shelfmark {
         }
         self.persist_session(cx);
         self.ensure_fallback(cx);
+        self.refresh_document_panels(cx);
         cx.notify();
     }
 
@@ -1671,8 +1732,11 @@ impl Shelfmark {
                 });
             }
         }
-        if index == self.active && self.docs[index].mode == ViewMode::Preview {
-            self.start_preview(index, window, cx);
+        if index == self.active {
+            if self.docs[index].mode == ViewMode::Preview {
+                self.start_preview(index, window, cx);
+            }
+            self.refresh_document_panels(cx);
         }
         platform::set_unsaved(self.docs.iter().any(|doc| doc.is_dirty()));
         self.ensure_fallback(cx);
@@ -2411,6 +2475,7 @@ impl Shelfmark {
         // Clearing `missing` reveals the tab; rebuild whichever view it needs
         // (an Edit tab may have no editor attached while it was missing).
         self.show_active_view(index, window, cx);
+        self.refresh_document_panels(cx);
         self.set_status(format!("Located {title}"), cx);
         window.refresh();
         cx.notify();
@@ -2719,6 +2784,10 @@ impl Shelfmark {
             self.show_about = false;
             self.focus_handle.focus(window, cx);
             cx.notify();
+        } else if self.find_visible {
+            self.close_find(window, cx);
+        } else if self.outline_visible {
+            self.close_outline(window, cx);
         } else if self.show_settings {
             self.show_settings = false;
             self.focus_handle.focus(window, cx);
@@ -3056,6 +3125,49 @@ impl Shelfmark {
     ) {
         self.dispatch_editor_action(Box::new(InputSelectAll), window, cx);
     }
+
+    fn action_show_find(&mut self, _: &ShowFind, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(window, cx);
+    }
+
+    fn action_find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_find(true, cx);
+    }
+
+    fn action_find_previous(&mut self, _: &FindPrevious, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_find(false, cx);
+    }
+
+    fn action_show_outline(
+        &mut self,
+        _: &ShowOutline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_outline(window, cx);
+    }
+
+    fn action_outline_next(&mut self, _: &OutlineNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.outline_next(cx);
+    }
+
+    fn action_outline_previous(
+        &mut self,
+        _: &OutlinePrevious,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.outline_previous(cx);
+    }
+
+    fn action_outline_activate(
+        &mut self,
+        _: &OutlineActivate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.outline_activate(window, cx);
+    }
     fn action_next_result(&mut self, _: &NextResult, _: &mut Window, cx: &mut Context<Self>) {
         if self.switcher_visible {
             let count = self.switcher_items(cx).len();
@@ -3375,7 +3487,19 @@ impl Render for Shelfmark {
                 .flex_1()
                 .min_w_0()
                 .child(self.render_external_banner(cx))
-                .child(self.render_content(cx)),
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.render_content(cx))
+                        .when(self.find_visible && self.active_doc().is_some(), |this| {
+                            this.child(self.render_find_bar(cx))
+                        })
+                        .when(self.outline_visible, |this| {
+                            this.child(self.render_outline_panel(cx))
+                        }),
+                ),
         );
 
         div()
@@ -3449,6 +3573,13 @@ impl Render for Shelfmark {
             .on_action(cx.listener(Self::action_minimize))
             .on_action(cx.listener(Self::action_zoom))
             .on_action(cx.listener(Self::action_open_logs))
+            .on_action(cx.listener(Self::action_show_find))
+            .on_action(cx.listener(Self::action_find_next))
+            .on_action(cx.listener(Self::action_find_previous))
+            .on_action(cx.listener(Self::action_show_outline))
+            .on_action(cx.listener(Self::action_outline_next))
+            .on_action(cx.listener(Self::action_outline_previous))
+            .on_action(cx.listener(Self::action_outline_activate))
             .on_action(cx.listener(Self::action_next_result))
             .on_action(cx.listener(Self::action_prev_result))
             .on_action(cx.listener(Self::action_quit))

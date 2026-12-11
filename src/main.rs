@@ -1,7 +1,9 @@
 mod app;
 mod export;
+mod find;
 mod instance;
 mod logo;
+mod markdown;
 mod menu;
 mod platform;
 mod print;
@@ -13,9 +15,11 @@ pub use shelfmark::{fuzzy, import, links, logging, store, switcher};
 
 use app::{
     CloseTab, DecreaseFontSize, Dismiss, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll,
-    EditUndo, ExportPdf, HideApp, HideOthers, IncreaseFontSize, MinimizeWindow, NewFile, NextResult,
-    NextTab, OpenFile, PrevResult, PreviousTab, PrintDocument, QuitApp, ReopenClosedTab,
-    ResetFontSize, SaveAs, SaveFile, Shelfmark, ShowSettings, ShowSwitcher, SwitchToTab,
+    EditUndo, ExportPdf, FindNext, FindPrevious, HideApp, HideOthers, IncreaseFontSize,
+    MinimizeWindow, NewFile, NextResult, NextTab, OpenFile, OutlineActivate, OutlineNext,
+    OutlinePrevious, PrevResult, PreviousTab, PrintDocument, QuitApp, ReopenClosedTab,
+    ResetFontSize, SaveAs, SaveFile, Shelfmark, ShowFind, ShowOutline, ShowSettings, ShowSwitcher,
+    SwitchToTab,
     ToggleMode, ToggleSidebar, ToggleTheme,
 };
 use gpui_kit::component::TitleBar;
@@ -68,6 +72,10 @@ fn main() {
             KeyBinding::new("cmd-shift-e", ExportPdf, None),
             KeyBinding::new("cmd-k", ShowSwitcher, None),
             KeyBinding::new("cmd-e", ToggleMode, None),
+            KeyBinding::new("cmd-f", ShowFind, None),
+            KeyBinding::new("cmd-g", FindNext, None),
+            KeyBinding::new("cmd-shift-g", FindPrevious, None),
+            KeyBinding::new("cmd-shift-o", ShowOutline, None),
             KeyBinding::new("cmd-s", SaveFile, None),
             KeyBinding::new("cmd-shift-s", SaveAs, None),
             KeyBinding::new("cmd-w", CloseTab, None),
@@ -84,6 +92,9 @@ fn main() {
             KeyBinding::new("ctrl-p", PrevResult, None),
             KeyBinding::new("down", NextResult, Some("QuickSwitcher")),
             KeyBinding::new("up", PrevResult, Some("QuickSwitcher")),
+            KeyBinding::new("down", OutlineNext, Some("Outline")),
+            KeyBinding::new("up", OutlinePrevious, Some("Outline")),
+            KeyBinding::new("enter", OutlineActivate, Some("Outline")),
             KeyBinding::new("cmd-shift-l", ToggleTheme, None),
             KeyBinding::new("cmd-,", ShowSettings, None),
             KeyBinding::new("cmd-\\", ToggleSidebar, None),
@@ -101,7 +112,6 @@ fn main() {
             KeyBinding::new("cmd-9", SwitchToTab { index: 8 }, None),
             KeyBinding::new("escape", Dismiss, None),
             KeyBinding::new("cmd-q", QuitApp, None),
-            KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
         ]);
 
         menu::install(cx, &menu::MenuState::default());

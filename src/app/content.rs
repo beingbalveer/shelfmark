@@ -446,6 +446,12 @@ impl Shelfmark {
                     .with_blockquote_style(blockquote)
                     .with_dark(self.dark_mode);
 
+                // The preview lives in an ordinary scrolling div, so
+                // `TextViewState::reveal_range` has no scroll container of its
+                // own to move; forward the revealed line's bounds to the
+                // article's scroll handle. Find and outline jumps rely on it.
+                let reveal_scroll = doc.preview_scroll.clone();
+
                 let preview_state = doc.preview_state.clone();
                 let body: AnyElement = match doc.preview_state.as_ref() {
                     // The active Preview tab owns the only parsed state; it is
@@ -457,6 +463,16 @@ impl Shelfmark {
                         let action_mono = cx.theme().mono_font_family.clone();
                         let action_border = extra.outline_variant;
                         TextView::new(state)
+                            .on_reveal(move |line, _window, _cx| {
+                                let viewport = reveal_scroll.bounds();
+                                let mut offset = reveal_scroll.offset();
+                                if line.bottom() > viewport.bottom() {
+                                    offset.y -= line.bottom() - viewport.bottom();
+                                } else if line.top() < viewport.top() {
+                                    offset.y += viewport.top() - line.top();
+                                }
+                                reveal_scroll.set_offset(offset);
+                            })
                             .style(text_style)
                             .text_size(px(self.font_size))
                             .line_height(relative(1.65))
@@ -532,7 +548,6 @@ impl Shelfmark {
                             .into_any_element()
                     }
                 };
-
                 let scroll = div()
                     .id(("preview-scroll", self.active))
                     .size_full()

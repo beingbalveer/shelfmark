@@ -2,11 +2,12 @@ use std::path::PathBuf;
 
 use crate::app::{
     AddFolder, CloseOtherTabs, CloseTab, CloseTabsToTheRight, DecreaseFontSize, EditCopy, EditCut,
-    EditPaste, EditRedo, EditSelectAll, EditUndo, ExportPdf, HideApp, HideOthers, IncreaseFontSize,
-    MinimizeWindow, NewFile, NextTab, OpenFile, OpenLogs, OpenRecent, OpenRecentClear, PreviousTab,
-    PrintDocument, QuitApp, ReopenClosedTab, ReportIssue, ResetFontSize, SaveAs, SaveFile,
-    ShowAbout, ShowAll, ShowDocumentation, ShowKeyboardShortcuts, ShowSettings, ShowSwitcher,
-    SwitchToTab, ToggleMode, ToggleSidebar, ToggleTheme, ZoomWindow,
+    EditPaste, EditRedo, EditSelectAll, EditUndo, ExportPdf, FindNext, FindPrevious, HideApp,
+    HideOthers, IncreaseFontSize, MinimizeWindow, NewFile, NextTab, OpenFile, OpenLogs, OpenRecent,
+    OpenRecentClear, PreviousTab, PrintDocument, QuitApp, ReopenClosedTab, ReportIssue,
+    ResetFontSize, SaveAs, SaveFile, ShowAbout, ShowAll, ShowDocumentation, ShowFind,
+    ShowKeyboardShortcuts, ShowOutline, ShowSettings, ShowSwitcher, SwitchToTab, ToggleMode,
+    ToggleSidebar, ToggleTheme, ZoomWindow,
 };
 use crate::store::recent_label;
 use gpui_kit::*;
@@ -101,6 +102,10 @@ fn menus(state: &MenuState) -> Vec<Menu> {
             MenuItem::os_action("Paste", EditPaste, OsAction::Paste).disabled(edit_disabled),
             MenuItem::os_action("Select All", EditSelectAll, OsAction::SelectAll)
                 .disabled(edit_disabled),
+            MenuItem::separator(),
+            MenuItem::action("Find…", ShowFind),
+            MenuItem::action("Find Next", FindNext),
+            MenuItem::action("Find Previous", FindPrevious),
         ]),
         Menu::new("View").items(vec![
             MenuItem::action("Increase Reading Size", IncreaseFontSize),
@@ -109,6 +114,7 @@ fn menus(state: &MenuState) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::action("Toggle Preview / Edit", ToggleMode).disabled(!state.has_document),
+            MenuItem::action("Outline", ShowOutline),
             MenuItem::action("Toggle Theme", ToggleTheme),
         ]),
         Menu::new("Navigate").items(vec![
@@ -137,7 +143,10 @@ fn menus(state: &MenuState) -> Vec<Menu> {
 
 #[cfg(test)]
 mod tests {
-    use crate::app::{EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo};
+    use crate::app::{
+        EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo, FindNext, FindPrevious,
+        ShowFind,
+    };
     use gpui_kit::{Action, MenuItem};
 
     fn edit_menu_actions() -> Vec<Box<dyn Action>> {
@@ -156,13 +165,16 @@ mod tests {
 
     #[test]
     fn edit_menu_dispatches_standard_input_actions() {
-        let expected: [Box<dyn Action>; 6] = [
+        let expected: [Box<dyn Action>; 9] = [
             Box::new(EditUndo),
             Box::new(EditRedo),
             Box::new(EditCut),
             Box::new(EditCopy),
             Box::new(EditPaste),
             Box::new(EditSelectAll),
+            Box::new(ShowFind),
+            Box::new(FindNext),
+            Box::new(FindPrevious),
         ];
         let actual = edit_menu_actions();
 

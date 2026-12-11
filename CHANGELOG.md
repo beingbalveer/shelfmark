@@ -33,6 +33,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `⌘⇧T` (File > Reopen Closed Tab) restores recently closed tabs with their mode and preview position.
 - Pin a tab from its context menu to keep it at the left; pinned tabs survive Close Other Tabs.
 - File > Close Other Tabs and Close Tabs to the Right skip dirty tabs and leave pinned tabs open.
+- In-document find (`⌘F`) with match counts, wrap-around next/previous (`⌘G` / `⇧⌘G`), and `esc` to return focus, in Preview and Edit.
+- Heading outline (`⌘⇧O`) built from ATX and Setext headings, ignoring fenced and indented code, with click and keyboard jumps in both modes.
 
 ### Fixed
 
@@ -44,6 +46,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A folder parent cycle or an over-deep folder chain in `library.json` is repaired on load instead of hanging the sidebar; recursive folder rendering and deletion are guarded too.
 - The Edit menu now works: Undo, Redo, Cut, Copy, Paste, and Select All route to the focused editor instead of the empty `MenuEdit` handler.
 - Menu items that cannot act (Save, Save As, Close Tab, Toggle Mode, Edit actions, tab navigation) are disabled instead of silently doing nothing.
+=======
+### Added
+
+- In-document find (`⌘F`) with match counts, wrap-around next/previous (`⌘G` / `⇧⌘G`), and `esc` to return focus, in Preview and Edit.
+- Heading outline (`⌘⇧O`) built from ATX and Setext headings, ignoring fenced and indented code, with click and keyboard jumps in both modes.
+>>>>>>> agent/coder/bd-23
 
 ## [0.2.0] - 2026-12-09
 
