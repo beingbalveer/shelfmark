@@ -55,13 +55,15 @@ fn default_sidebar_width() -> f32 {
     SIDEBAR_DEFAULT_WIDTH
 }
 
-/// Clamp a reading size to the supported range. A non-finite value (for
-/// example `NaN` from a hand-edited `settings.json`) falls back to the default.
+/// Clamp a reading size to the supported range and snap it to a whole pixel,
+/// which is the step the settings stepper and shortcuts use. A non-finite
+/// value (for example `NaN` from a hand-edited `settings.json`) falls back to
+/// the default.
 pub fn clamp_font_size(font_size: f32) -> f32 {
     if !font_size.is_finite() {
         return FONT_SIZE_DEFAULT;
     }
-    font_size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX)
+    font_size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX).round()
 }
 
 /// Clamp an interface scale to the supported range, mapping `NaN` to the
@@ -627,7 +629,10 @@ mod tests {
         assert_eq!(clamp_font_size(f32::INFINITY), FONT_SIZE_DEFAULT);
         assert_eq!(clamp_font_size(12.0), FONT_SIZE_MIN);
         assert_eq!(clamp_font_size(13.0), 13.0);
+        assert_eq!(clamp_font_size(13.4), 13.0);
+        assert_eq!(clamp_font_size(13.6), 14.0);
         assert_eq!(clamp_font_size(17.0), 17.0);
+        assert_eq!(clamp_font_size(19.7), FONT_SIZE_MAX);
         assert_eq!(clamp_font_size(20.0), 20.0);
         assert_eq!(clamp_font_size(25.0), FONT_SIZE_MAX);
     }

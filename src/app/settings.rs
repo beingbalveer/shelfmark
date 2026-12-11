@@ -108,6 +108,7 @@ impl Shelfmark {
         let extra = crate::theme::extra(self.dark_mode);
         let active_theme = self.store.settings.theme;
         let font_size = self.font_size;
+        let ui_scale = self.ui_scale;
 
         let choice =
             |label: &'static str, active: bool, id: &'static str, on_click: ChoiceHandler| {
