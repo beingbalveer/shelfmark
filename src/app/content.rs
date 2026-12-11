@@ -290,7 +290,9 @@ impl Shelfmark {
                                 })),
                         )
                         .child(Button::new("close-missing").label("Close Tab").on_click(
-                            cx.listener(|this, _, _, cx| this.request_close(this.active, cx)),
+                            cx.listener(|this, _, window, cx| {
+                                this.request_close(this.active, window, cx)
+                            }),
                         )),
                 )
                 .into_any_element();

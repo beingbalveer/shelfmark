@@ -554,17 +554,24 @@ impl Shelfmark {
         let loaded = match loaded {
             Ok(loaded) => loaded,
             Err(error) => {
-                self.docs[index].loading = false;
-                self.docs[index].load_task = None;
                 if self.docs[index].restored {
                     // Restored tabs stay around so the user can locate the file.
-                    self.docs[index].missing = true;
-                } else {
-                    self.docs.remove(index);
-                    self.active = active_after_removal(self.active, index, self.docs.len());
-                    self.persist_session();
+                    // The tab renders its own "File not found" state, so a toast
+                    // at launch for every missing session file would be noise.
+                    let doc = &mut self.docs[index];
+                    doc.loading = false;
+                    doc.load_task = None;
+                    doc.missing = true;
+                    cx.notify();
+                    return;
                 }
+                self.docs.remove(index);
                 self.set_status_error(error);
+                let active = active_after_removal(self.active, index, self.docs.len());
+                self.active = active;
+                self.persist_session();
+                // The revealed tab may have released its view while inactive.
+                self.activate(active, window, cx);
                 cx.notify();
                 return;
             }
@@ -752,14 +759,16 @@ impl Shelfmark {
             restored: false,
         });
         let index = self.docs.len() - 1;
-        self.active = index;
+        // Switching to the placeholder releases the previous tab's parsed
+        // preview, just like any other tab switch.
+        self.activate(index, window, cx);
         self.start_load(index, window, cx);
         self.persist_session();
         self.status = None;
         cx.notify();
     }
 
-    fn close_tab_at(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn close_tab_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.docs.len() {
             return;
         }
@@ -767,10 +776,13 @@ impl Shelfmark {
         self.active = active_after_removal(self.active, index, self.docs.len());
         self.persist_session();
         platform::set_unsaved(self.docs.iter().any(|doc| doc.is_dirty()));
+        // Closing may reveal a tab whose preview/editor was released while it
+        // was inactive, so rebuild whatever the new active tab needs.
+        self.activate(self.active, window, cx);
         cx.notify();
     }
 
-    fn request_close(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn request_close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.docs.get(index) else {
             return;
         };
@@ -778,11 +790,11 @@ impl Shelfmark {
             self.pending_close = Some(doc.path.clone());
             cx.notify();
         } else {
-            self.close_tab_at(index, cx);
+            self.close_tab_at(index, window, cx);
         }
     }
 
-    fn close_pending(&mut self, save: bool, cx: &mut Context<Self>) {
+    fn close_pending(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.pending_close.take() else {
             return;
         };
@@ -792,7 +804,7 @@ impl Shelfmark {
         if save && !self.save_at(index, cx) {
             return;
         }
-        self.close_tab_at(index, cx);
+        self.close_tab_at(index, window, cx);
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -908,6 +920,9 @@ impl Shelfmark {
         };
         // Never write a placeholder before its file has been read.
         if doc.loading {
+            let title = doc.title.clone();
+            self.set_status(format!("{title} is still loading — nothing to save yet"));
+            cx.notify();
             return true;
         }
         let title = doc.title.clone();
@@ -1056,8 +1071,7 @@ impl Shelfmark {
             }
         }
         let mut changed = false;
-        let mut preview_needed = false;
-        for (index, doc) in self.docs.iter_mut().enumerate() {
+        for doc in self.docs.iter_mut() {
             if doc.loading {
                 continue;
             }
@@ -1092,15 +1106,18 @@ impl Shelfmark {
                 doc.dirty.mark_saved();
                 doc.external_change = false;
                 changed = true;
-                if index == self.active && doc.mode == ViewMode::Preview {
-                    preview_needed = true;
-                }
             }
         }
-        if preview_needed {
-            self.start_preview(self.active, window, cx);
-        }
         if changed {
+            // A reappeared or externally replaced file may have left the active
+            // tab without the view its mode needs (missing tabs build nothing).
+            let active_ready = self
+                .docs
+                .get(self.active)
+                .is_some_and(|doc| !doc.missing && !doc.loading);
+            if active_ready {
+                self.show_active_view(self.active, window, cx);
+            }
             cx.notify();
         }
     }
@@ -1339,9 +1356,9 @@ impl Shelfmark {
             }
         }
         self.persist_session();
-        if self.docs[index].mode == ViewMode::Preview {
-            self.start_preview(index, window, cx);
-        }
+        // Clearing `missing` reveals the tab; rebuild whichever view it needs
+        // (an Edit tab may have no editor attached while it was missing).
+        self.show_active_view(index, window, cx);
         self.set_status(format!("Located {title}"));
         window.refresh();
         cx.notify();
@@ -1429,25 +1446,25 @@ impl Shelfmark {
         self.save_active(cx);
     }
 
-    fn action_close(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn action_close(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         if !self.docs.is_empty() {
-            self.request_close(self.active, cx);
+            self.request_close(self.active, window, cx);
         }
     }
 
-    fn action_next(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn action_next(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.docs.len() > 1 {
-            self.active = (self.active + 1) % self.docs.len();
-            self.persist_session();
-            cx.notify();
+            self.activate((self.active + 1) % self.docs.len(), window, cx);
         }
     }
 
-    fn action_prev(&mut self, _: &PreviousTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn action_prev(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.docs.len() > 1 {
-            self.active = (self.active + self.docs.len() - 1) % self.docs.len();
-            self.persist_session();
-            cx.notify();
+            self.activate(
+                (self.active + self.docs.len() - 1) % self.docs.len(),
+                window,
+                cx,
+            );
         }
     }
 
@@ -1523,7 +1540,7 @@ impl Shelfmark {
     fn action_close_others(
         &mut self,
         action: &CloseOtherTabs,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if action.index >= self.docs.len() {
@@ -1535,12 +1552,15 @@ impl Shelfmark {
                 self.docs.remove(index);
             }
         }
-        self.active = self
+        let active = self
             .docs
             .iter()
             .position(|doc| doc.path == keep)
             .unwrap_or(0);
+        self.active = active;
         self.persist_session();
+        // The kept tab may have been inactive, so its view was released.
+        self.activate(active, window, cx);
         cx.notify();
     }
 
@@ -1563,7 +1583,7 @@ impl Shelfmark {
     fn action_remove_library_file(
         &mut self,
         action: &RemoveLibraryFile,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.store
@@ -1571,15 +1591,19 @@ impl Shelfmark {
             .files
             .retain(|file| file.path != action.path);
         self.store.save_library();
+        let previous_active = self.docs.get(self.active).map(|doc| doc.path.clone());
         for index in (0..self.docs.len()).rev() {
             if self.docs[index].path == action.path && !self.docs[index].is_dirty() {
                 self.docs.remove(index);
             }
         }
-        if self.active >= self.docs.len() {
-            self.active = self.docs.len().saturating_sub(1);
-        }
+        // Keep the previously active tab active unless it was the one removed.
+        self.active = previous_active
+            .and_then(|path| self.docs.iter().position(|doc| doc.path == path))
+            .unwrap_or_else(|| self.active.min(self.docs.len().saturating_sub(1)));
         self.persist_session();
+        // Closing the active tab reveals one whose view may need rebuilding.
+        self.activate(self.active, window, cx);
         cx.notify();
     }
 

@@ -76,7 +76,9 @@ impl Shelfmark {
                     )
                     .on_mouse_down(
                         MouseButton::Middle,
-                        cx.listener(move |this, _, _, cx| this.request_close(index, cx)),
+                        cx.listener(move |this, _, window, cx| {
+                            this.request_close(index, window, cx)
+                        }),
                     )
                     .context_menu(move |menu, _, _| {
                         menu.menu("Close Other Tabs", Box::new(CloseOtherTabs { index }))
@@ -129,8 +131,8 @@ impl Shelfmark {
                                     .bg(tab_theme.background)
                                     .text_color(tab_theme.foreground)
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.request_close(index, cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.request_close(index, window, cx);
                                 cx.stop_propagation();
                             }))
                             .child(Icon::new(IconName::Close).with_size(px(14.))),
