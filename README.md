@@ -1,5 +1,9 @@
 # Shelfmark
 
+[![CI](https://github.com/beingbalveer/shelfmark/actions/workflows/ci.yml/badge.svg)](https://github.com/beingbalveer/shelfmark/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Latest release](https://img.shields.io/github/v/release/beingbalveer/shelfmark)](https://github.com/beingbalveer/shelfmark/releases)
+
 A native macOS Markdown reader and virtual library, built in **Rust + GPUI** — the same language and GPU-accelerated UI framework that powers [Zed](https://zed.dev).
 
 No WebView. No JavaScript runtime. Markdown is laid out and rendered natively with Metal.
@@ -63,7 +67,7 @@ Mermaid diagrams and KaTeX math are **not** supported: rendering them would requ
 cargo test
 ```
 
-31 unit tests cover multi-folder membership, unfiled-root transitions, recursive folder deletion without touching disk files, canonical-path deduplication, atomic document and JSON persistence, missing-file relocation, orphan-folder recovery, tab-index adjustment, and fuzzy Quick Switcher ranking.
+The test suite covers multi-folder membership, unfiled-root transitions, recursive folder deletion without touching disk files, canonical-path deduplication, atomic document and JSON persistence, missing-file relocation, orphan-folder recovery, tab-index adjustment, and fuzzy Quick Switcher ranking. Run `cargo test` for the full list; CI runs the same suite on every pull request.
 
 ## Build
 
@@ -83,6 +87,8 @@ cargo run
 # Re-render every icon asset from the canonical vector (resources/AppIcon.svg)
 ./tools/render-icon.sh
 ```
+
+See [docs/RELEASING.md](docs/RELEASING.md) for signing, notarizing, and publishing a release.
 
 Requirements: Rust 1.87+, Xcode command line tools, macOS 14+.
 
@@ -161,6 +167,19 @@ resources/            canonical AppIcon vector + rendered app icon PNGs (logo: s
 scripts/              release packaging and debug bundle runner
 tools/                vector icon renderer
 ```
+
+## Documentation and community
+
+- [Contributing](CONTRIBUTING.md) — setup, checks, and pull request expectations
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Security policy](SECURITY.md) — how to report a vulnerability privately
+- [Changelog](CHANGELOG.md)
+- [Architecture](docs/ARCHITECTURE.md) — modules, data model, persistence, and threading
+- [Releasing](docs/RELEASING.md) — signing, notarizing, and publishing a build
+- [Roadmap](docs/ROADMAP.md)
+- [Privacy](docs/PRIVACY.md) — no network, no telemetry, all data local
+- [Third-party notices](THIRD_PARTY_NOTICES.md)
+- [License](LICENSE) (MIT)
 
 ## License
 

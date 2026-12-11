@@ -1,0 +1,74 @@
+name: Bug report
+description: Report a reproducible problem with Shelfmark.
+title: "[Bug] "
+labels: ["type/bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to file a bug. Please search existing issues
+        first and include enough detail for someone else to reproduce the problem.
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS version
+      description: Found under the Apple menu > About This Mac.
+      placeholder: "macOS 14.5"
+    validations:
+      required: true
+  - type: input
+    id: app-version
+    attributes:
+      label: Shelfmark version
+      description: The release you downloaded, or Shelfmark > About Shelfmark once available.
+      placeholder: "0.2.0"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the exact steps, including the file type or folder layout if relevant.
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: Screenshot or recording
+      description: Drag an image or video here if it helps show the problem.
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Console output
+      description: |
+        Shelfmark does not write a log file yet (the planned location is
+        `~/Library/Logs/Shelfmark/`). If the app crashed, paste the Console
+        report or the crash file from `~/Library/Logs/DiagnosticReports`.
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else?
+      description: Window size, display setup, or other context that might matter.
+    validations:
+      required: false
