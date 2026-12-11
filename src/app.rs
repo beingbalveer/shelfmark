@@ -88,6 +88,8 @@ actions!(
         ShowSwitcher,
         ToggleMode,
         SaveFile,
+        ExportPdf,
+        PrintDocument,
         CloseTab,
         NextTab,
         PreviousTab,
@@ -343,6 +345,7 @@ pub struct Shelfmark {
     next_load_id: u64,
     /// Menu bar state last installed, so unchanged state does not rebuild it.
     installed_menu: crate::menu::MenuState,
+    print_job_active: bool,
 }
 
 /// Delay before a queued session write runs. Keeping it off the tab-switch
@@ -508,6 +511,7 @@ impl Shelfmark {
             _window_appearance_subscription: appearance_subscription,
             next_load_id: 0,
             installed_menu: crate::menu::MenuState::default(),
+            print_job_active: false,
         };
 
         app.restore_session(window, cx);
@@ -2472,6 +2476,84 @@ impl Shelfmark {
         self.spawn_save_panel(index, SaveIntent::SaveOnly, window, cx);
     }
 
+    fn action_export_pdf(&mut self, _: &ExportPdf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.print_job_active {
+            return;
+        }
+        let Some(doc) = self.active_doc() else {
+            return;
+        };
+        let content = doc.content.clone();
+        let title = doc.title.to_string();
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export as PDF")
+            .set_file_name(format!("{title}.pdf"))
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        else {
+            return;
+        };
+        let path = pdf_path(path);
+
+        self.print_job_active = true;
+        self.set_status("Preparing PDF…", cx);
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let html = cx
+                .background_executor()
+                .spawn(async move { crate::export::render_html(&content) })
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.print_job_active = false;
+                match crate::print::export_pdf(&html, &path) {
+                    Ok(()) => {
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "PDF".to_string());
+                        this.set_status(format!("Exported {name}"), cx);
+                    }
+                    Err(error) => this.set_status_error(format!("Export failed: {error}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn action_print(&mut self, _: &PrintDocument, window: &mut Window, cx: &mut Context<Self>) {
+        if self.print_job_active {
+            return;
+        }
+        let Some(doc) = self.active_doc() else {
+            return;
+        };
+        let content = doc.content.clone();
+
+        self.print_job_active = true;
+        self.set_status("Preparing to print…", cx);
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let html = cx
+                .background_executor()
+                .spawn(async move { crate::export::render_html(&content) })
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.print_job_active = false;
+                match crate::print::print_document(&html) {
+                    // The print panel is its own feedback, including when
+                    // the user cancels it.
+                    Ok(()) => this.status = None,
+                    Err(error) => this.set_status_error(format!("Print failed: {error}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn action_close(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         if !self.docs.is_empty() {
             self.request_close(self.active, window, cx);
@@ -2981,6 +3063,24 @@ fn library_changed(library: &Library, on_disk: &[u8]) -> bool {
         Err(_) => false,
     }
 }
+
+/// Make sure a user-typed destination ends in `.pdf` without clobbering a
+/// multi-part name such as `notes.v2`.
+fn pdf_path(mut path: PathBuf) -> PathBuf {
+    if path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+    {
+        return path;
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| format!("{}.pdf", name.to_string_lossy()))
+        .unwrap_or_else(|| "document.pdf".to_string());
+    path.set_file_name(file_name);
+    path
+}
 fn tint_index(key: &str) -> usize {
     key.bytes().fold(0usize, |acc, byte| {
         acc.wrapping_mul(31).wrapping_add(byte as usize)
@@ -3113,6 +3213,8 @@ impl Render for Shelfmark {
             .when(has_document, |this| {
                 this.on_action(cx.listener(Self::action_save))
                     .on_action(cx.listener(Self::action_save_as))
+                    .on_action(cx.listener(Self::action_export_pdf))
+                    .on_action(cx.listener(Self::action_print))
                     .on_action(cx.listener(Self::action_close))
                     .on_action(cx.listener(Self::action_toggle))
             })

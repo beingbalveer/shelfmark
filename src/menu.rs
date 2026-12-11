@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
 use crate::app::{
-    AddFolder, CloseTab, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo, HideApp,
-    HideOthers, MinimizeWindow, NewFile, NextTab, OpenFile, OpenLogs, OpenRecent, OpenRecentClear,
-    PreviousTab, QuitApp, ReportIssue, SaveAs, SaveFile, ShowAbout, ShowAll, ShowDocumentation,
-    ShowKeyboardShortcuts, ShowSettings, ShowSwitcher, SwitchToTab, ToggleMode, ToggleSidebar,
-    ToggleTheme, ZoomWindow,
+    AddFolder, CloseTab, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo, ExportPdf,
+    HideApp, HideOthers, MinimizeWindow, NewFile, NextTab, OpenFile, OpenLogs, OpenRecent,
+    OpenRecentClear, PreviousTab, PrintDocument, QuitApp, ReportIssue, SaveAs, SaveFile, ShowAbout,
+    ShowAll, ShowDocumentation, ShowKeyboardShortcuts, ShowSettings, ShowSwitcher, SwitchToTab,
+    ToggleMode, ToggleSidebar, ToggleTheme, ZoomWindow,
 };
 use crate::store::recent_label;
 use gpui_kit::*;
@@ -74,6 +74,8 @@ fn menus(state: &MenuState) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Save", SaveFile).disabled(!state.has_document),
             MenuItem::action("Save As…", SaveAs).disabled(!state.has_document),
+            MenuItem::action("Export as PDF…", ExportPdf).disabled(!state.has_document),
+            MenuItem::action("Print…", PrintDocument).disabled(!state.has_document),
             MenuItem::separator(),
             MenuItem::action("Close Tab", CloseTab).disabled(!state.has_document),
         ]),

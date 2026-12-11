@@ -36,7 +36,8 @@ No WebView. No JavaScript runtime. Markdown is laid out and rendered natively wi
 - **Native Markdown preview** with headings, lists, tables, blockquotes, inline code, syntax-highlighted fenced code, links, task lists, and selectable text
 - **Zed-style chrome**: custom titlebar tabs, compact sidebar, status bar, and Light/Dark/System themes with a persisted toggle
 - **Settings dialog** (`⌘,`): System/Light/Dark appearance and 14/16/18 px reading sizes, persisted across launches
-- **Native macOS menu bar**: Shelfmark (About, Settings), File (New, Open, Open Recent, Save, Save As, Close Tab), Edit, View, Navigate, Window, and Help menus with working shortcuts
+- **Native macOS menu bar**: Shelfmark (About, Settings), File (New, Open, Open Recent, Save, Save As, Export as PDF, Print, Close Tab), Edit, View, Navigate, Window, and Help menus with working shortcuts
+- **Export as PDF…** (`⇧⌘E`) and **Print…** (`⌘P`) from the File menu render the active document — preview or edit buffer — without app chrome
 - **Large, readable type**: adjustable 14/16/18 px reading size and a 13 px monospace editor
 - **Tabs** with dirty indicators, close buttons, middle-click close, context menus, horizontal overflow scrolling, `⌘[` / `⌘]`, and `⌘1`–`⌘9` navigation
 - **Virtual folders**:
@@ -48,7 +49,7 @@ No WebView. No JavaScript runtime. Markdown is laid out and rendered natively wi
   - rename and delete folders (files are never deleted)
   - right-click **Reveal in Finder** / **Remove from Folder**
 - **One simple sidebar tree**: loose files and folders only, with no section headers or duplicate library views
-- **Quick Switcher** (`⌘P` / `⌘K`) with fuzzy matching, folder badges, duplicate-name disambiguation, and arrow/Ctrl-N/P navigation
+- **Quick Switcher** (`⌘K`) with fuzzy matching, folder badges, duplicate-name disambiguation, and arrow/Ctrl-N/P navigation
 - **Native editor** (`⌘E`) with `⌘S` save and atomic temp-file + rename writes
 - **Live reload** when an open file changes on disk (500 ms polling), missing-file detection with a **Locate…** recovery flow, and an external-edit conflict banner for dirty buffers
 - **Own-window Markdown links**: relative links between Markdown files open in tabs; web links go to the default browser
@@ -110,7 +111,9 @@ Local builds are ad-hoc signed with the hardened runtime and are not notarized, 
 | `⌘O` | Open Markdown files |
 | `⌘N` | New untitled document |
 | `⇧⌘S` | Save As |
-| `⌘P` / `⌘K` | Quick Switcher |
+| `⌘P` | Print the active document |
+| `⌘⇧E` | Export the active document as PDF |
+| `⌘K` | Quick Switcher |
 | `⌘,` | Settings |
 | `⌘E` | Toggle Preview / Edit |
 | `⌘⇧L` | Toggle Light / Dark theme |
@@ -163,6 +166,10 @@ src/
 │   ├── sidebar.rs    folder tree, file rows, drag and drop, context menus
 │   └── status.rs     status bar
 ├── platform.rs       Finder open queues, unsaved/quit signals
+├── export.rs         print-oriented Markdown → HTML renderer
+├── print.rs          PDF export and system print entry points
+├── print/
+│   └── mac.rs        AppKit HTML ➜ paginated PDF / print bridge
 ├── fuzzy.rs          Quick Switcher scorer
 ├── logo.rs           embedded in-app logo
 ├── store.rs          library/session/settings JSON model

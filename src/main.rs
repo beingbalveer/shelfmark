@@ -1,8 +1,10 @@
 mod app;
+mod export;
 mod instance;
 mod logo;
 mod menu;
 mod platform;
+mod print;
 mod theme;
 mod watcher;
 mod window;
@@ -10,10 +12,10 @@ mod window;
 pub use shelfmark::{fuzzy, import, links, logging, store, switcher};
 
 use app::{
-    CloseTab, Dismiss, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo, HideApp,
-    HideOthers, MinimizeWindow, NewFile, NextResult, NextTab, OpenFile, PrevResult, PreviousTab,
-    QuitApp, SaveAs, SaveFile, Shelfmark, ShowSettings, ShowSwitcher, SwitchToTab, ToggleMode,
-    ToggleSidebar, ToggleTheme,
+    CloseTab, Dismiss, EditCopy, EditCut, EditPaste, EditRedo, EditSelectAll, EditUndo, ExportPdf,
+    HideApp, HideOthers, MinimizeWindow, NewFile, NextResult, NextTab, OpenFile, PrevResult,
+    PreviousTab, PrintDocument, QuitApp, SaveAs, SaveFile, Shelfmark, ShowSettings, ShowSwitcher,
+    SwitchToTab, ToggleMode, ToggleSidebar, ToggleTheme,
 };
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
@@ -49,7 +51,8 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("cmd-o", OpenFile, None),
             KeyBinding::new("cmd-n", NewFile, None),
-            KeyBinding::new("cmd-p", ShowSwitcher, None),
+            KeyBinding::new("cmd-p", PrintDocument, None),
+            KeyBinding::new("cmd-shift-e", ExportPdf, None),
             KeyBinding::new("cmd-k", ShowSwitcher, None),
             KeyBinding::new("cmd-e", ToggleMode, None),
             KeyBinding::new("cmd-s", SaveFile, None),

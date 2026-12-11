@@ -26,6 +26,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **File > Save As…** (`⇧⌘S`) writes the buffer to a chosen path and re-points the tab and library entry.
 - **File > Open Recent** lists the last ten documents, persists across launches, prunes deleted paths, and has **Clear Menu**.
 - **Help** menu with **Shelfmark Documentation**, **Keyboard Shortcuts**, and **Report an Issue**, opened in the default browser.
+- **File > Export as PDF…** (`⇧⌘E`) renders the active document (including unsaved edits) to a paginated, print-styled PDF.
+- **File > Print…** (`⌘P`) opens the system print panel for the same rendered content.
+- Quick Switcher moved to `⌘K` to free `⌘P` for printing.
 
 ### Fixed
 

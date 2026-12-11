@@ -224,7 +224,7 @@ impl Shelfmark {
                                         .font_family(cx.theme().mono_font_family.clone())
                                         .text_size(px(10.5))
                                         .text_color(extra.on_surface_variant)
-                                        .child("⌘P"),
+                                        .child("⌘K"),
                                 ),
                         )
                         .when(!recent.is_empty(), |this| {

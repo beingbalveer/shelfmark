@@ -5756,6 +5756,7 @@ dependencies = [
  "cocoa",
  "gpui-kit",
  "libc",
+ "markdown",
  "notify",
  "objc",
  "rfd",
