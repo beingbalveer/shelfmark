@@ -1,3 +1,7 @@
+// cocoa 0.27 deprecates its AppKit bindings in favor of objc2, which this
+// module still bridges through the existing objc 0.2 API.
+#![allow(deprecated)]
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
