@@ -150,34 +150,39 @@ fn main() {
             titlebar.traffic_light_position = Some(point(px(14.), px(13.)));
         }
 
-        let (handle, view) = open_window(window_options, cx, |window, cx| {
+        let open_task = open_window(window_options, cx, |window, cx| {
             cx.new(|cx| Shelfmark::new(window, cx))
-        })
-        .expect("failed to open Shelfmark window");
-
-        let view_handle = view.clone();
-        let _ = handle.update(cx, |_, window, cx| {
-            window.on_window_should_close(cx, move |window, cx| {
-                // Persist any queued tab/session change before the window goes away.
-                view_handle.update(cx, |view, _| view.flush_session());
-                let bounds = window.bounds();
-                let mut store = store::Store::load();
-                store.session.window = Some(store::WindowRect {
-                    x: bounds.origin.x.into(),
-                    y: bounds.origin.y.into(),
-                    width: bounds.size.width.into(),
-                    height: bounds.size.height.into(),
-                });
-                let _ = store.save_session();
-
-                if platform::has_unsaved() {
-                    platform::request_quit();
-                    false
-                } else {
-                    true
-                }
-            });
         });
+        cx.spawn(async move |cx| {
+            let (handle, view) = match open_task.await {
+                Ok(opened) => opened,
+                Err(error) => panic!("failed to open Shelfmark window: {error}"),
+            };
+            let view_handle = view.clone();
+            let _ = handle.update(cx, |_, window, cx| {
+                window.on_window_should_close(cx, move |window, cx| {
+                    // Persist any queued tab/session change before the window goes away.
+                    view_handle.update(cx, |view, _| view.flush_session());
+                    let bounds = window.bounds();
+                    let mut store = store::Store::load();
+                    store.session.window = Some(store::WindowRect {
+                        x: bounds.origin.x.into(),
+                        y: bounds.origin.y.into(),
+                        width: bounds.size.width.into(),
+                        height: bounds.size.height.into(),
+                    });
+                    let _ = store.save_session();
+
+                    if platform::has_unsaved() {
+                        platform::request_quit();
+                        false
+                    } else {
+                        true
+                    }
+                });
+            });
+        })
+        .detach();
 
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

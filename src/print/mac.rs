@@ -16,7 +16,11 @@
 //! a foreground handler rather than the background executor.
 
 #![allow(unexpected_cfgs)] // objc 0.2's msg_send! probes `feature = "cargo-clippy"`.
-#![allow(unsafe_op_in_unsafe_fn)] // Every AppKit call in this module is FFI.
+#![allow(unsafe_op_in_unsafe_fn)]
+// Every AppKit call in this module is FFI.
+// cocoa 0.27 deprecates its AppKit bindings in favor of objc2, which this
+// module still bridges through the existing objc 0.2 API.
+#![allow(deprecated)]
 
 use std::ffi::c_void;
 use std::path::Path;
